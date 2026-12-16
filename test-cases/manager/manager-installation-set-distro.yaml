@@ -1,0 +1,12 @@
+test_duration: 60
+
+sizing_db:  # no OCI match (DenseIO min 16 vCPUs)
+  vcpu: 2
+  memory: '>=16'
+
+n_db_nodes: 1
+n_loaders: 0
+
+client_encrypt: true
+
+user_prefix: manager-installation

@@ -1,0 +1,33 @@
+test_metadata:
+  description: >-
+    Artifacts validation test for the official ScyllaDB Azure x86_64 image: provisions a single
+    Standard_L8s_v3 node from the published Scylla machine image and runs the artifact smoke
+    checks. Verifies the image itself, not cluster behaviour, so no load and no nemesis.
+  test_type: artifacts
+  tier: sanity
+  duration_class: short
+  supported_backends:
+    - azure
+  stress_tools: []
+  nemesis_labels:
+    - NoOpMonkey
+  team_ownership: scylladb/testing-infrastructure
+
+cluster_backend: 'azure'
+azure_region_name: "eastus"
+use_preinstalled_scylla: true
+backtrace_decoding: false
+sizing_db:
+  vcpu: 8
+  memory: '>=64'
+  local_disk_gb: '>=1500'  # ~80% of Standard_L8s_v3's 1920GB
+#root_disk_size_db: 50
+instance_provision: "spot"
+instance_provision_fallback_on_demand: false  # todo lukasz: add support for fallback on demand for azure
+spot_termination_retry: ["spot", "on_demand"]
+n_db_nodes: 1
+n_loaders: 0
+n_monitor_nodes: 0
+nemesis_class_name: 'NoOpMonkey'
+test_duration: 60
+user_prefix: 'artifacts-azure-image'

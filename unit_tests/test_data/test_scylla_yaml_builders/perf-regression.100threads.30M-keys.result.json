@@ -1,0 +1,29 @@
+{
+  "broadcast_address": "__NODE_PRIVATE_ADDRESS__",
+  "broadcast_rpc_address": "__NODE_PRIVATE_ADDRESS__",
+  "listen_address": "__NODE_PRIVATE_ADDRESS__",
+  "endpoint_snitch": "org.apache.cassandra.locator.GossipingPropertyFileSnitch",
+  "rpc_address": "__NODE_PRIVATE_ADDRESS__",
+  "cluster_name": "dummy_cluster",
+  "seed_provider": [
+    {
+      "class_name": "org.apache.cassandra.locator.SimpleSeedProvider",
+      "parameters": [
+        {
+          "seeds": "__SEED_NODE_IPS__"
+        }
+      ]
+    }
+  ],
+  "experimental_features": [],
+  "prometheus_address": "0.0.0.0",
+  "rf_rack_valid_keyspaces": true,
+  "internode_compression": "rack",
+  "internode_compression_enable_advanced": true,
+  "rpc_dict_training_when": "when_leader",
+  "alternator_enforce_authorization": false,
+  "auto_bootstrap": true,
+  "enable_ipv6_dns_lookup": false,
+  "listen_interface": "eth0",
+  "hinted_handoff_enabled": false
+}

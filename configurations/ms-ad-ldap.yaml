@@ -1,0 +1,3 @@
+use_ldap: true
+ldap_server_type: 'ms_ad'
+use_ldap_authorization: true

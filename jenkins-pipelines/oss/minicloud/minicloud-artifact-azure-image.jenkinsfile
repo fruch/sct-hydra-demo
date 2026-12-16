@@ -1,0 +1,24 @@
+#!groovy
+
+// The regular Azure image artifacts test, run against minicloud instead of real Azure.
+//
+// It runs on the lab KVM agent. The PR label test-provision-minicloud-azure runs the same test on an
+// Azure sct-runner; moving this job there too is a follow-up. The default image is a pinned
+// marketplace URN, so the job needs no scylla_version: SCT takes it from the URN. A caller can pass
+// a community gallery or a private gallery image id in azure_image_db instead.
+
+def lib = library identifier: 'sct@snapshot', retriever: legacySCM(scm)
+
+artifactsPipeline(
+    backend: 'azure',
+    azure_region_name: 'eastus',
+    test_config: '''["test-cases/artifacts/azure-image.yaml", "configurations/minicloud.yaml", "configurations/minicloud/azure.yaml"]''',
+    minicloud: true,
+    local_agent: true,
+
+    azure_image_db: 'scylladb1631195365807:scylladb-enterprise-vm:scylla-enterprise-vm:2026.3.3',
+
+    provision_type: 'on_demand',
+    timeout: [time: 90, unit: 'MINUTES'],
+    post_behavior_db_nodes: 'destroy',
+)

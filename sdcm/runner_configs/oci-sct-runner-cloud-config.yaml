@@ -1,0 +1,54 @@
+#cloud-config
+
+# The boot volume is launched larger than the image it comes from (see OciSctRunner._create_instance).
+# Growing the volume does not grow the filesystem: without this the extra space stays outside the root
+# partition and `df' keeps reporting the image's original size.
+growpart:
+  mode: auto
+  devices: ['/']
+  ignore_growroot_disabled: false
+
+resize_rootfs: true
+
+# Remove opc user early
+bootcmd:
+  - userdel -f -r opc 2>/dev/null || true
+  - groupdel opc || true
+
+users:
+  - name: ubuntu
+    uid: 1000
+    groups: [sudo, adm, docker]
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    lock_passwd: false
+
+ssh_deletekeys: false
+disable_root: false
+
+runcmd:
+  # Get SSH keys from instance metadata and add to ubuntu user
+  - mkdir -p /home/ubuntu/.ssh
+  - chmod 700 /home/ubuntu/.ssh
+  # Fetch keys from OCI metadata service.
+  # SCT-1335: sshd is up by now and the runner image already has a key, so never empty the file in place:
+  # a login in that moment was refused. Write a temp file and rename it, and keep the old keys if the fetch fails.
+  - |
+    KEYS=$(mktemp /home/ubuntu/.ssh/authorized_keys.XXXXXX)
+    if curl -sf -H "Authorization: Bearer Oracle" -L http://169.254.169.254/opc/v2/instance/metadata/ssh_authorized_keys \
+        > "$KEYS" && [ -s "$KEYS" ]; then
+      chmod 600 "$KEYS"
+      chown ubuntu:ubuntu "$KEYS"
+      mv -f "$KEYS" /home/ubuntu/.ssh/authorized_keys
+    else
+      rm -f "$KEYS"
+    fi
+  - chown -R ubuntu:ubuntu /home/ubuntu
+  # Assign the VNIC's IPv6 address and default route in the guest OS
+  - |
+    VNICS=$(curl -sf -H "Authorization: Bearer Oracle" http://169.254.169.254/opc/v2/vnics/) || true
+    IPV6=$(echo "$VNICS" | python3 -c "import json,sys;print(json.load(sys.stdin)[0].get('ipv6Addresses',[''])[0])" 2>/dev/null)
+    GW=$(echo "$VNICS" | python3 -c "import json,sys;print(json.load(sys.stdin)[0].get('ipv6VirtualRouterIp',''))" 2>/dev/null)
+    IFACE=$(ip -o -4 route show default | awk '{print $5}' | head -1)
+    [ -n "$IPV6" ] && ip -6 addr add "$IPV6/128" dev "$IFACE" 2>/dev/null || true
+    [ -n "$GW" ] && ip -6 route add default via "$GW" dev "$IFACE" 2>/dev/null || true

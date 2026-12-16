@@ -1,0 +1,86 @@
+test_metadata:
+  description: >-
+    Cluster-growth scale test: a 15-node cluster gets a dataset of 50M rows of 1KB (about 50GB), then a
+    cassandra-stress write load, a read load over that dataset and SisyphusMonkey start, and the
+    cluster is grown towards a target size in batches while they run, with fullscans throughout.
+    The loads then run for one more round on the full-size cluster, and for more rounds until a
+    minimum number of nemeses was executed.
+    The dataset is moderate on purpose: these jobs test the number of nodes (topology changes, schema
+    and gossip at scale, under load and nemesis), not the data volume. Bootstrap that streams a large
+    dataset is left to the large-dataset longevity tests, whose nemeses add and replace nodes.
+    Parameterised by the pipelines into the 15-25, 40-60, 180-200 and 450-500 node growth jobs.
+  test_type: scale
+  tier: tier2
+  duration_class: medium
+  supported_backends:
+    - aws
+  stress_tools:
+    - cassandra-stress
+  workload: mixed
+  nemesis_labels:
+    - SisyphusMonkey
+  team_ownership: scylladb/testing-infrastructure
+
+test_duration: 600
+# 50M rows of 1KB (1 column * 1024B), about 50GB: 25M rows from each of the two loaders.
+prepare_write_cmd:  [ "cassandra-stress write cl=ALL n=25000000 -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode cql3 native -rate threads=25 -pop seq=1..25000000         -col 'n=FIXED(1) size=FIXED(1024)' -log interval=5",
+                      "cassandra-stress write cl=ALL n=25000000 -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode cql3 native -rate threads=25 -pop seq=25000001..50000000  -col 'n=FIXED(1) size=FIXED(1024)' -log interval=5"
+                    ]
+
+# Started right before the cluster grows (see grow_cluster_during_stress): one loader writes over
+# 1..100M (overwriting the 50M prepared rows and adding 50M more), the other reads back the 50M
+# prepared rows. Both are run again each time they end before the cluster reaches
+# cluster_target_size, and once more after it, on the full-size cluster. After that they are run
+# again for as long as fewer than minimum_nemesis_to_execute nemeses were executed.
+stress_cmd: [ "cassandra-stress write cl=QUORUM duration=10m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode cql3 native -rate threads=25 -pop seq=1..100000000 -col 'n=FIXED(1) size=FIXED(1024)' -log interval=5",
+              "cassandra-stress read cl=QUORUM duration=10m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode cql3 native -rate threads=25 -pop seq=1..50000000   -col 'n=FIXED(1) size=FIXED(1024)' -log interval=5"
+             ]
+
+round_robin: true
+grow_cluster_during_stress: true
+
+n_db_nodes: 15
+add_node_cnt: 5
+cluster_target_size: 25
+n_loaders: 2
+
+sizing_db:  # no OCI match (DenseIO min 16 vCPUs)
+  vcpu: 2
+  memory: '>=16'
+  arch: x86_64
+# EC2 Fleet (spot) is also offered every other AWS type matching sizing_db with the same vCPUs and memory -
+# today i7i, i7ie, i4i and i3en .large, whichever sizing didn't pick as instance_type_db - at lower priority,
+# so a large spot request can still be fulfilled when the preferred pool is exhausted, which is common at
+# this scale. Local disk size and CPU generation differ between them.
+aws_fleet_db_use_alternatives: true
+# Every DB node, initial or added while the cluster grows, launches through EC2 Fleet with the alternatives
+# above, spot or nothing, in batches of 10. The racks are logical (simulated_racks), so the nodes an AZ has no
+# spot capacity for spill into the region's other AZs. The scale-cluster Jenkins jobs pass the same
+# `provision_type: 'spot_fleet'`.
+instance_provision: spot_fleet
+instance_provision_fallback_on_demand: false
+# The loaders and the monitor run on-demand: a reclaimed loader stops the stress and a reclaimed monitor
+# ends the run, which on a multi-hour scale test costs far more than the on-demand price of these three nodes.
+instance_provision_loader: on_demand
+instance_provision_monitor: on_demand
+# Scale tests provision very large clusters (100+ nodes) and want the region fixed and
+# controlled rather than silently relocated. AZ-level fallback within the configured region
+# is unaffected. Region relocation on this scale is also what exceeded the fixed Jenkins
+# "Provision Resources" stage timeout in the SCT-779 incident, but that leak class is now
+# handled independently of this setting: EC2 Fleet requests are synchronous, and the fleet and
+# its launch template are tagged so clean-resources removes whatever a killed run leaves behind.
+fallback_to_next_region: false
+
+run_fullscan: ['{"mode": "table_and_aggregate", "ks_cf": "keyspace1.standard1", "interval": 10}']
+
+nemesis_class_name: 'SisyphusMonkey'
+nemesis_during_prepare: false
+# The growth and one stress_cmd round can end after two or three nemeses. The bigger the cluster, the
+# more each extra round costs, so the bigger configurations in configurations/scale/ lower this number.
+minimum_nemesis_to_execute: 7
+
+user_prefix: 'cluster-base-scale-test'
+
+use_preinstalled_scylla: true
+
+internode_compression: 'all'

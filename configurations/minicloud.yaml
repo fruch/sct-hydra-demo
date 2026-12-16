@@ -1,0 +1,57 @@
+# Overlay for any test run against minicloud instead of a real cloud. Layer it after the
+# test-case yaml, e.g.
+#
+#   test_config: '''["test-cases/artifacts/ami.yaml", "configurations/minicloud.yaml"]'''
+#
+# This overlay is MANDATORY for minicloud runs — it is the single delivery mechanism for
+# these parameters (env exports run after SCTConfiguration is built and never reach
+# params). MinicloudManager.preflight_check() fails fast when it is missing. It is
+# configuration, so a single run can override any of it, and none of it needs a pipeline
+# change once minicloud grows the missing feature.
+
+# KMS is off by default. minicloud emulates AWS KMS, GCP Cloud KMS and Azure Key Vault, so a run
+# on any of the three backends can opt in with SCT_ENTERPRISE_DISABLE_KMS=false (add
+# SCT_ENABLE_KMS_KEY_ROTATION=true for rotation).
+enterprise_disable_kms: true
+enable_kms_key_rotation: false
+
+# on_demand by default. minicloud also serves the spot APIs (spot instances are ordinary VMs that
+# are never reclaimed), so a run may opt in with SCT_INSTANCE_PROVISION=spot.
+instance_provision: 'on_demand'
+
+# Guests live on minicloud's userspace switch and are reachable only from the host running
+# them, which is where SCT itself runs.
+ip_ssh_connections: 'private'
+
+# iotune on an emulated disk measures the host page cache, so SCT runs scylla_setup with
+# --no-io-setup on minicloud and these files replace iotune output.
+force_run_iotune: false
+scylla_d_overrides_files:
+  - configurations/minicloud/scylla.d/io.conf
+  - configurations/minicloud/scylla.d/io_properties.yaml
+
+# The emulator runs out of capacity only where minicloud_exhausted_capacity says so, so by
+# default a capacity fallback can only mask a real bug — and minicloud rejects
+# DescribeVpcPeeringConnections (region ranking) outright. Keeps the aws_config.yaml defaults
+# (both true for aws) from re-enabling fallback under minicloud; a run that tests the AZ
+# fallback sets SCT_FALLBACK_TO_NEXT_AVAILABILITY_ZONE=true with an exhausted zone.
+fallback_to_next_availability_zone: false
+fallback_to_next_region: false
+
+# Kernel-panic checkers poll the (emulated) console endpoint and spam connection errors
+# once the container stops before the checker threads do — off from the start instead.
+enable_kernel_panic_checker: false
+
+# minicloud runs with --cross-arch=fail: an aarch64 type on the x86-64 hosts fails at launch
+# instead of crawling under TCG. Pin sizing to x86_64 so full-size test-cases, whose sizing
+# constraints resolve to Graviton on AWS, still launch. Merges with any sizing the test-case
+# sets; a literal instance_type_* skips sizing and is unaffected.
+sizing_db:
+  arch: x86_64
+sizing_loader:
+  arch: x86_64
+sizing_monitor:
+  arch: x86_64
+
+# cloud-sized stress can end before the upgrade does, so rerun it in 5-minute passes until the upgrade is done.
+keep_stress_alive_during_upgrade: true

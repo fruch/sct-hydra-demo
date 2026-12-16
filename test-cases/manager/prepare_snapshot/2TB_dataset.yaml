@@ -1,0 +1,16 @@
+test_duration: 2880
+
+sizing_db:
+  vcpu: '>=12'
+  memory: '>=96'
+  local_disk_gb: '>=3000'
+sizing_loader:
+  vcpu: 8
+  memory: '>=16'
+
+n_db_nodes: 3
+n_loaders: 4
+
+mgmt_prepare_snapshot_size: 2048  # GB
+
+user_prefix: manager-helper

@@ -1,0 +1,24 @@
+test_duration: 300
+user_prefix: 'functional'
+
+n_db_nodes: 4
+k8s_n_scylla_pods_per_cluster: 3
+
+n_loaders: 1
+k8s_loader_run_type: 'dynamic'
+k8s_loader_cluster_name: 'sct-loaders'
+
+n_monitor_nodes: 0
+
+# Possible values for the 'k8s_scylla_operator_helm_repo' option are following:
+# - https://storage.googleapis.com/scylla-operator-charts/latest
+# - https://storage.googleapis.com/scylla-operator-charts/stable
+# NOTE: pinned to a release: the 'latest' charts deploy the moving 'scylla-operator:latest' image (operator master),
+#       which doesn't match the chart and changes under the tests (e.g. its Grafana 13 gets evicted on GKE).
+k8s_scylla_operator_helm_repo: 'https://storage.googleapis.com/scylla-operator-charts/stable'
+k8s_scylla_operator_chart_version: 'v1.22.0'
+# NOTE: If 'k8s_scylla_operator_docker_image' option is not set
+# then the one from helm chart will be used.
+k8s_scylla_operator_docker_image: ''
+k8s_deploy_monitoring: false
+k8s_functional_test_dataset: MULTI_COLUMNS_DATA

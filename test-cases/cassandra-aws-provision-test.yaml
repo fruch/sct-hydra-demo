@@ -1,0 +1,39 @@
+test_metadata:
+  description: >-
+    Provisioning smoke test for the Apache Cassandra backend on AWS: brings up a single Cassandra node
+    from a dedicated AMI plus a Scylla-image loader and runs a one-minute cassandra-stress write. KMS
+    encryption-at-rest and the commit-log check thread are switched off because they are Scylla-only.
+  test_type: cassandra
+  tier: ondemand
+  duration_class: short
+  supported_backends:
+    - aws
+  stress_tools:
+    - cassandra-stress
+  workload: write
+  nemesis_labels: []
+  team_ownership: scylladb/testing-infrastructure
+
+test_duration: 60
+n_db_nodes: 1
+n_loaders: 1
+sizing_db:  # arch pinned: Cassandra AMI (Ubuntu 22.04) is amd64-only
+  vcpu: 4
+  memory: '>=32'
+  arch: x86_64
+root_disk_size_db: 100
+sizing_loader:
+  vcpu: 2
+  memory: '>=8'
+
+db_type: cassandra
+cassandra_version: '4.1'
+ami_id_db_cassandra: 'resolve:ssm:/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id'
+
+user_prefix: 'cassandra-aws-test'
+
+# Cassandra does not use Scylla's KMS encryption-at-rest or CommitLogCheckThread
+enable_kms_key_rotation: false
+run_commit_log_check_thread: false
+
+stress_cmd: ["cassandra-stress write cl=ONE duration=1m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=1)' -mode cql3 native -rate threads=10 -pop seq=1..10000 -log interval=5"]

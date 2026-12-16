@@ -1,0 +1,445 @@
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published by
+# the Free Software Foundation; either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+#
+# See LICENSE for more details.
+#
+# Copyright (c) 2020 ScyllaDB
+
+import builtins
+import contextlib
+import logging
+import os
+import re
+import time
+from enum import Enum
+from itertools import chain
+
+from sdcm.loader import ScyllaBenchHDRExporter, ScyllaBenchStressExporter
+from sdcm.prometheus import nemesis_metrics_obj
+from sdcm.provision.helpers.certificate import SCYLLA_SSL_CONF_DIR, TLSAssets
+from sdcm.reporting.tooling_reporter import ScyllaBenchVersionReporter
+from sdcm.sct_events.base import publish_log_line_event
+from sdcm.sct_events.loaders import (
+    SCYLLA_BENCH_ERROR_EVENTS_PATTERNS,
+    SCYLLA_BENCH_NORMAL_EVENTS_PATTERNS,
+    ScyllaBenchEvent,
+)
+from sdcm.stress_thread import DockerBasedStressThread
+from sdcm.utils.argus import report_stress_command
+from sdcm.utils.common import FileFollowerThread, convert_metric_to_ms
+from sdcm.utils.docker_remote import RemoteDocker
+from sdcm.utils.remote_logger import HDRHistogramFileLogger
+from sdcm.wait import wait_for
+
+LOGGER = logging.getLogger(__name__)
+
+
+class ScyllaBenchModes(str, Enum):
+    WRITE = "write"
+    READ = "read"
+    MIXED = "mixed"
+    COUNTER_UPDATE = "counter_update"
+    COUNTER_READ = "counter_read"
+    SCAN = "scan"
+
+
+class ScyllaBenchWorkloads(str, Enum):
+    UNIFORM = "uniform"
+    TIMESERIES = "timeseries"
+    SEQUENTIAL = "sequential"
+
+
+class ScyllaBenchStressEventsPublisher(FileFollowerThread):
+    def __init__(self, node, sb_log_filename, event_id=None, stop_test_on_failure: bool = True):
+        super().__init__()
+        self.sb_log_filename = sb_log_filename
+        self.node = str(node)
+        self.event_id = event_id
+        self.stop_test_on_failure = stop_test_on_failure
+
+    def run(self):
+        while not self.stopped():
+            exists = os.path.isfile(self.sb_log_filename)
+            if not exists:
+                time.sleep(0.5)
+                continue
+
+            for line_number, line in enumerate(self.follow_file(self.sb_log_filename)):
+                if self.stopped():
+                    break
+
+                publish_log_line_event(
+                    chain(SCYLLA_BENCH_ERROR_EVENTS_PATTERNS, SCYLLA_BENCH_NORMAL_EVENTS_PATTERNS),
+                    line,
+                    self.node,
+                    line_number,
+                    event_id=self.event_id,
+                    stop_test_on_failure=self.stop_test_on_failure,
+                )
+
+
+class ScyllaBenchThread(DockerBasedStressThread):
+    DOCKER_IMAGE_PARAM_NAME = "stress_image.scylla-bench"
+    _SB_STATS_MAPPING = {
+        # Mapping for scylla-bench statistic and configuration keys to db stats keys
+        "Mode": (str, "Mode"),
+        "Workload": (str, "Workload"),
+        "Timeout": (int, "Timeout"),
+        "Consistency level": (str, "Consistency level"),
+        "Partition count": (int, "Partition count"),
+        "Clustering rows": (int, "Clustering rows"),
+        "Page size": (int, "Page size"),
+        "Concurrency": (int, "Concurrency"),
+        "Connections": (int, "Connections"),
+        "Maximum rate": (int, "Maximum rate"),
+        "Client compression": (bool, "Client compression"),
+        "Clustering row size": (int, "Clustering row size"),
+        "Rows per request": (int, "Rows per request"),
+        "Total rows": (int, "Total rows"),
+        "max": (int, "latency max"),
+        "99.9th": (int, "latency 99.9th percentile"),
+        "99th": (int, "latency 99th percentile"),
+        "95th": (int, "latency 95th percentile"),
+        "90th": (int, "90th"),
+        "median": (int, "latency median"),
+        "Operations/s": (int, "op rate"),
+        "Rows/s": (int, "row rate"),
+        "Total ops": (int, "Total partitions"),
+        "Time (avg)": (int, "Total operation time"),
+        "Max error number at row": (int, "Max error number at row"),
+        "Max error number": (str, "Max error number"),
+        "Retries": (str, "Retries"),
+        "number": (int, "Retries number"),
+        "min interval": (int, "Retries min interval"),
+        "max interval": (int, "Retries max interval"),
+        "handler": (str, "Retries handler"),
+        "Hdr memory consumption": (int, "Hdr memory consumption bytes"),
+        "raw latency": (str, "raw latency"),
+        "mean": (int, "latency mean"),
+    }
+
+    def __init__(
+        self,
+        stress_cmd,
+        loader_set,
+        timeout,
+        node_list=None,
+        round_robin=False,
+        stop_test_on_failure=False,
+        stress_num=1,
+        credentials=None,
+        params=None,
+    ):
+        super().__init__(
+            loader_set=loader_set,
+            stress_cmd=stress_cmd,
+            timeout=timeout,
+            stress_num=stress_num,
+            node_list=node_list,
+            round_robin=round_robin,
+            params=params,
+            stop_test_on_failure=stop_test_on_failure,
+        )
+        if credentials := self.loader_set.get_db_auth():
+            if "username=" not in self.stress_cmd:
+                self.stress_cmd += " -username {} -password {}".format(*credentials)
+
+        if not any(opt in self.stress_cmd for opt in ("-error-at-row-limit", "-error-limit")):
+            result = re.search(r"-retry-number[= ]+(\d+) ", self.stress_cmd)
+            if not (result and int(result.group(1)) > 1):
+                # make it fail after having 1000 errors at row
+                self.stress_cmd += " -error-at-row-limit 1000"
+
+        # Find stress mode:
+        #    "scylla-bench -workload=sequential -mode=write -replication-factor=3 -partition-count=100"
+        #    "scylla-bench -workload=uniform -mode=read -replication-factor=3 -partition-count=100"
+        self.sb_mode: ScyllaBenchModes = ScyllaBenchModes(re.search(r"-mode=(.+?) ", stress_cmd).group(1))
+        self.sb_workload: ScyllaBenchWorkloads = ScyllaBenchWorkloads(
+            re.search(r"-workload=(.+?) ", stress_cmd).group(1)
+        )
+        self.hdr_tags = self.set_hdr_tags()
+        self.stop_test_on_failure = stop_test_on_failure
+
+    def set_hdr_tags(self) -> list:
+        if self.sb_mode.lower() in ("write", "counter_update"):
+            return ["co-fixed"]
+        elif self.sb_mode.lower() == "mixed":
+            return ["co-fixed-write", "co-fixed-read"]
+        elif self.sb_mode.lower() in ("read", "counter_read", "scan"):
+            return ["co-fixed"]
+        else:
+            raise ValueError(f"Unknown scylla-bench mode: {self.sb_mode}")
+
+    def get_datacenter_name_for_loader(self, loader):
+        datacenter_name_per_region = self.loader_set.get_datacenter_name_per_region(db_nodes=self.node_list)
+        datacenter_cmd = ""
+        if loader_dc := datacenter_name_per_region.get(loader.region):
+            datacenter_cmd = f" -datacenter={loader_dc} "
+        else:
+            LOGGER.error(
+                "Not found datacenter for loader region '%s'. Datacenter per loader dict: %s",
+                loader.region,
+                datacenter_name_per_region,
+            )
+        return datacenter_cmd
+
+    def adjust_cmd_node_option(self, stress_cmd, loader, cmd_runner):
+        """
+        Adjusts the stress command to include node and rack options based on the current configuration.
+        This method modifies the provided `stress_cmd` string to specify which database nodes and racks
+        should be targeted by the stress tool. It appends node IPs and, if applicable, rack and datacenter
+        information to the command. The adjustments depend on the loader's region, rack, and the test
+        configuration parameters.
+
+        Args:
+            stress_cmd (str): The initial stress command to be adjusted.
+            loader: The loader node object for which the command is being constructed.
+            cmd_runner: The object used to run commands on the loader.
+
+        Returns:
+            str: The adjusted stress command string with node and rack options appended as needed.
+        """
+        LOGGER.debug("Start adjusting stress command to use nodes: %s", stress_cmd)
+        dc_options_cmd = ""
+        if self.params.get("rack_aware_loader"):
+            LOGGER.debug("Rack-aware loader is enabled, trying to pin stress command to rack")
+            # if there are multiple rack/AZs configured, we'll try to configue s-b to pin to them
+            rack_names = self.loader_set.get_rack_names_per_datacenter_and_rack_idx(db_nodes=self.node_list)
+            by_region_rack_names = self.loader_set.get_rack_names_per_datacenter_from_rack_mapping(rack_names)
+            if any(len(racks) > 1 for racks in by_region_rack_names.values()):
+                if not (loader_rack := rack_names.get((str(loader.region), str(loader.rack)))):
+                    # NOTE: fail fast if we cannot find proper rack value when rack-awareness is enabled
+                    raise ValueError(
+                        f"Rack name not found for loader {loader} in region {loader.region} and rack {loader.rack}"
+                    )
+
+                dc_options_cmd = f"-rack={loader_rack} "
+                LOGGER.debug("Rack value for stress command:  %s", dc_options_cmd)
+
+        if self.loader_set.test_config.MULTI_REGION or dc_options_cmd:
+            # The datacenter name can be received from "nodetool status" output. It's possible for DB nodes only,
+            # not for loader nodes. So call next function for DB nodes
+            if not (loader_dc := self.get_datacenter_name_for_loader(loader)):
+                # NOTE: fail fast if we cannot find datacenter name
+                raise ValueError(f"Datacenter name not found for loader {loader} in region {loader.region}")
+            dc_options_cmd += loader_dc
+
+        node_ip_list = [n.cql_address for n in self.node_list]
+
+        stress_cmd += f" -nodes {','.join(node_ip_list)}"
+        if dc_options_cmd:
+            stress_cmd += f" {dc_options_cmd}"
+        LOGGER.debug("Final stress command: %s", stress_cmd)
+        return stress_cmd
+
+    def create_stress_cmd(self, stress_cmd, loader, cmd_runner):
+        # Select first seed node to send the scylla-bench cmds
+        stress_cmd = self.adjust_cmd_node_option(stress_cmd, loader, cmd_runner)
+
+        if self.params.get("client_encrypt"):
+            for ssl_file in loader.ssl_conf_dir.iterdir():
+                if ssl_file.is_file():
+                    cmd_runner.send_files(str(ssl_file), str(SCYLLA_SSL_CONF_DIR / ssl_file.name), verbose=True)
+            stress_cmd = f"{stress_cmd.strip()} -tls -tls-ca-cert-file {SCYLLA_SSL_CONF_DIR}/{TLSAssets.CA_CERT}"
+
+            if self.params.get("peer_verification"):
+                stress_cmd = f"{stress_cmd.strip()} -tls-host-verification"
+            if self.params.get("client_encrypt_mtls"):
+                stress_cmd = (
+                    f"{stress_cmd.strip()} -tls-client-key-file {SCYLLA_SSL_CONF_DIR}/{TLSAssets.CLIENT_KEY} "
+                    f"-tls-client-cert-file {SCYLLA_SSL_CONF_DIR}/{TLSAssets.CLIENT_CERT}"
+                )
+
+        return stress_cmd
+
+    def _run_stress(self, loader, loader_idx, cpu_idx):  # noqa: PLR0914
+        if not os.path.exists(loader.logdir):
+            os.makedirs(loader.logdir, exist_ok=True)
+
+        log_id = self._build_log_file_id(loader_idx, cpu_idx, None)
+        log_file_name = os.path.join(loader.logdir, f"scylla-bench-{self.sb_mode.value}-{log_id}.log")
+        hdrh_logger_context = contextlib.nullcontext()
+        log_id = self._build_log_file_id(loader_idx, cpu_idx, None)
+        remote_hdr_file_name = f"hdrh-scyllabench-{self.sb_mode.value}-{log_id}.hdr"
+        local_hdr_file_name = os.path.join(loader.logdir, remote_hdr_file_name)
+        loader.remoter.run(f"touch $HOME/{remote_hdr_file_name}", ignore_status=False, verbose=False)
+        remote_hdr_file_name_full_path = loader.remoter.run(
+            f"realpath $HOME/{remote_hdr_file_name}",
+            ignore_status=False,
+            verbose=False,
+        ).stdout.strip()
+
+        cpu_options = ""
+        if self.stress_num > 1:
+            cpu_options = f'--cpuset-cpus="{cpu_idx}"'
+
+        extra_docker_opts = (
+            f"{cpu_options} --label shell_marker={self.shell_marker} "
+            '--network=host --entrypoint="" --security-opt seccomp=unconfined '
+            f"-v {remote_hdr_file_name_full_path}:/{remote_hdr_file_name}:z"
+        )
+
+        if "k8s" in self.params.get("cluster_backend"):
+            cmd_runner = loader.remoter
+            cmd_runner_name = loader.remoter.pod_name
+            cleanup_context = contextlib.nullcontext()
+        else:
+            cmd_runner = cleanup_context = RemoteDocker(
+                loader, self.params.get("stress_image.scylla-bench"), extra_docker_opts=extra_docker_opts
+            )
+            cmd_runner_name = loader.ip_address
+
+        if self.sb_mode == ScyllaBenchModes.WRITE and self.sb_workload == ScyllaBenchWorkloads.TIMESERIES:
+            loader.parent_cluster.sb_write_timeseries_ts = write_timestamp = time.time_ns()
+            LOGGER.debug("Set start-time: %s", write_timestamp)
+            stress_cmd = re.sub(r"SET_WRITE_TIMESTAMP", f"{write_timestamp}", self.stress_cmd)
+            LOGGER.debug("Replaced stress command: %s", stress_cmd)
+
+        elif self.sb_mode == ScyllaBenchModes.READ and self.sb_workload == ScyllaBenchWorkloads.TIMESERIES:
+            write_timestamp = wait_for(
+                lambda: loader.parent_cluster.sb_write_timeseries_ts,
+                step=5,
+                timeout=30,
+                text='Waiting for "scylla-bench -workload=timeseries -mode=write" been started, to pick up timestamp',
+            )
+            LOGGER.debug("Found write timestamp %s", write_timestamp)
+            stress_cmd = re.sub(r"GET_WRITE_TIMESTAMP", f"{write_timestamp}", self.stress_cmd)
+            LOGGER.debug("replaced stress command %s", stress_cmd)
+        else:
+            stress_cmd = self.stress_cmd
+            LOGGER.debug("Scylla bench command: %s", self.stress_cmd)
+
+        stress_cmd = self.create_stress_cmd(stress_cmd, loader, cmd_runner)
+        try:
+            prefix, *_ = stress_cmd.split("scylla-bench", maxsplit=1)
+            reporter = ScyllaBenchVersionReporter(cmd_runner, prefix, loader.parent_cluster.test_config.argus_client())
+            reporter.report()
+        except Exception:  # noqa: BLE001
+            LOGGER.info("Failed to collect scylla-bench version information", exc_info=True)
+
+        if self.params.get("use_hdrhistogram"):
+            stress_cmd += f" --hdr-latency-file={remote_hdr_file_name}"
+            hdrh_logger_context = HDRHistogramFileLogger(
+                node=loader,
+                remote_log_file=remote_hdr_file_name_full_path,
+                target_log_file=os.path.join(loader.logdir, remote_hdr_file_name),
+            )
+            # NOTE: running dozens of commands in parallel on a single SCT runner
+            #       it is easy to get stress command to run earlier than the HDRH file
+            #       starts being read.
+            #       So, to avoid data loss by time mismatch we start reading earlier
+            #       to make sure we do not race with stress threads start time.
+            hdrh_logger_context.start()
+        else:
+            hdrh_logger_context = contextlib.nullcontext()
+
+        report_stress_command(
+            client=loader.parent_cluster.test_config.argus_client(),
+            stress_cmd=stress_cmd,
+            log_path=log_file_name,
+            loader_name=loader.name,
+        )
+        with (
+            cleanup_context,
+            ScyllaBenchStressExporter(
+                instance_name=cmd_runner_name,
+                metrics=nemesis_metrics_obj(),
+                stress_operation=str(self.sb_mode.value),
+                stress_log_filename=log_file_name,
+                loader_idx=loader_idx,
+            ),
+            ScyllaBenchStressEventsPublisher(node=loader, sb_log_filename=log_file_name) as publisher,
+            ScyllaBenchEvent(node=loader, stress_cmd=stress_cmd, log_file_name=log_file_name) as scylla_bench_event,
+            ScyllaBenchHDRExporter(
+                instance_name=cmd_runner_name,
+                hdr_tags=self.hdr_tags,
+                metrics=nemesis_metrics_obj(),
+                stress_operation=str(self.sb_mode.value),
+                stress_log_filename=local_hdr_file_name,
+                loader_idx=loader_idx,
+                cpu_idx=cpu_idx,
+            ),
+            hdrh_logger_context,
+        ):
+            publisher.event_id = scylla_bench_event.event_id
+            result = None
+            try:
+                result = cmd_runner.run(
+                    cmd=stress_cmd,
+                    timeout=self.timeout,
+                    log_file=log_file_name,
+                    retry=0,
+                    timestamp_logs=True,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.configure_event_on_failure(stress_event=scylla_bench_event, exc=exc)
+
+        return loader, result, scylla_bench_event
+
+    def _parse_stress_summary(self, lines: list) -> dict:
+        """
+        Parsing bench results, only parse the summary results.
+        Collect results of all nodes and return a dictionaries' list,
+        the new structure data will be easy to parse, compare, display or save.
+        """
+        results = {
+            "keyspace_idx": None,
+            "stdev gc time(ms)": None,
+            "Total errors": None,
+            "total gc count": None,
+            "loader_idx": None,
+            "total gc time (s)": None,
+            "total gc mb": 0,
+            "cpu_idx": None,
+            "avg gc time(ms)": None,
+            "latency mean": None,
+        }
+
+        for line in lines:
+            line.strip()
+            # Parse load params
+
+            if line.startswith("Results"):
+                continue
+            if "c-o fixed latency" in line:
+                # Ignore C-O Fixed latencies
+                #
+                # c-o fixed latency :
+                #   max:        5.668863ms
+                #   99.9th:	    5.537791ms
+                #   99th:       3.440639ms
+                #   95th:       3.342335ms
+                break
+
+            split = line.split(":", maxsplit=1)
+            if len(split) < 2:
+                continue
+            key = split[0].strip()
+            value = " ".join(split[1].split())
+            if value_opts := self._SB_STATS_MAPPING.get(key):
+                value_type, target_key = value_opts
+                match value_type:
+                    case builtins.int:
+                        if value.isdecimal():
+                            value = int(value)
+                        else:
+                            value = convert_metric_to_ms(value)
+                    case builtins.bool:
+                        value = value.lower() == "true"
+                    case builtins.str:
+                        pass
+                    case _:
+                        LOGGER.debug("unknown value type found: `%s`", value_type)
+                results[target_key] = value
+            else:
+                LOGGER.debug("unknown result key found: `%s` with value `%s`", key, value)
+        row_rate = results.get("row rate")
+        if row_rate is not None:
+            results["partition rate"] = row_rate
+        return results

@@ -1,0 +1,38 @@
+# TODO: Go over it and fix detauls
+instance_provision: 'spot'
+azure_region_name:
+  - eastus
+user_credentials_path: '~/.ssh/scylla_test_id_ed25519'
+
+azure_instance_type_db: ''
+azure_instance_type_db_oracle: ''
+azure_image_db_oracle: ''
+azure_instance_type_loader: ''
+azure_instance_type_monitor: ''
+
+azure_provision_stuck_vm_timeout: 900  # seconds before VM in 'creating' status is treated as stuck
+azure_provision_stuck_vm_recreate_attempts: 3
+azure_provision_stuck_vm_total_timeout: 4500  # total seconds budget for the whole stuck-VM recovery loop
+azure_image_loader: 'Canonical:ubuntu-26_04-lts:{arch_sku}:latest'
+azure_image_monitor: 'Canonical:ubuntu-24_04-lts:server:latest'
+
+availability_zone: ''
+root_disk_size_monitor: 50  # GB, remove this field if default disk size should be used
+root_disk_size_db: 30  # GB, increase root disk for larger swap (maximum: 16G)
+azure_image_username: 'scyllaadm'
+ami_loader_user: 'ubuntu'
+ami_monitor_user: 'ubuntu'
+
+ami_id_db_scylla: ''
+
+use_preinstalled_scylla: true
+
+backup_bucket_backend: 'azure'
+backup_bucket_location: 'manager-backup-tests-us-east-1'
+
+kms_key_rotation_interval: 60
+
+data_volume_disk_num: 0
+data_volume_disk_type: 'gp2'
+data_volume_disk_size: 500
+data_volume_disk_iops: 10000 # depend on type iops could be 100-16000 for io2|io3 and 3000-16000 for gp3

@@ -1,0 +1,49 @@
+test_metadata:
+  description: >-
+    Longevity test validating encryption-at-rest combined with client/server TLS and role-based
+    authorization on a ~50GB dataset, running mixed cassandra-stress workloads (including an MV
+    profile) for ~1 day on a 6-node single-DC cluster with SisyphusMonkey nemesis.
+  test_type: longevity
+  tier: ondemand
+  duration_class: long
+  supported_backends:
+    - aws
+  stress_tools:
+    - cassandra-stress
+  workload: mixed
+  features:
+    - encryption-at-rest
+    - tls-ssl
+    - authorization
+  team_ownership: scylladb/storage-qa
+
+test_duration: 1940
+prepare_write_cmd: ["cassandra-stress write cl=QUORUM n=100000000 -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode cql3 native -rate threads=100 -pop seq=1..100000000"]
+
+stress_cmd: ["cassandra-stress mixed cl=QUORUM duration=960m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode cql3 native  -rate threads=100 -pop seq=1..100000000 -log interval=5",
+             "cassandra-stress user profile=/tmp/cs_mv_profile.yaml ops'(insert=3,read1=1,read2=1,read3=1)' cl=QUORUM duration=960m -mode cql3 native -rate threads=20"]
+
+stress_read_cmd: ["cassandra-stress read cl=QUORUM duration=1440m -mode cql3 native  -rate threads=50 -pop seq=1..100000000 -log interval=5"]
+
+run_fullscan: ['{"mode": "table_and_aggregate", "ks_cf": "keyspace1.standard1", "interval": 60}']
+n_db_nodes: 6
+n_loaders: 3
+
+sizing_db:
+  vcpu: 16
+  # OCI DenseIO.E5 at 16 vCPUs provides 96 GB (12 GB/OCPU); other clouds still pick >=128 naturally.
+  memory: '>=96'
+  arch: x86_64
+  local_disk_gb: '>=3000'
+sizing_loader:
+  vcpu: 8
+  memory: '>=16'
+
+nemesis_class_name: 'SisyphusMonkey'
+nemesis_seed: 111
+user_prefix: 'longevity-encrypt-at-rest-50gb-1d'
+
+space_node_threshold: 644245094
+
+server_encrypt: true
+client_encrypt: true

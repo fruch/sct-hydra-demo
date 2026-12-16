@@ -1,0 +1,79 @@
+test_metadata:
+  description: >-
+    Alternator longevity test of about 3 hours of load on a multi-DC cluster with 3 nodes in each of
+    2 DCs and SisyphusMonkey. YCSB runs 50/50 read and update on an LWT table and a non-LWT table
+    with rack-aware and region-aware loaders.
+  test_type: longevity
+  tier: tier2
+  duration_class: medium
+  supported_backends:
+    - aws
+  stress_tools:
+    - ycsb
+  workload: alternator
+  features:
+    - multi-dc
+    - rack-aware
+  team_ownership: scylladb/alternator
+
+test_duration: 480
+prepare_write_cmd:
+  - >-
+    bin/ycsb load dynamodb -P workloads/workloadc -threads 80 -p recordcount=6990500
+    -p fieldcount=10 -p fieldlength=512 -p dataintegrity=true
+    -p insertstart=0 -p insertcount=3495250
+
+  - >-
+    bin/ycsb load dynamodb -P workloads/workloadc -threads 80 -p recordcount=6990500
+    -p fieldcount=10 -p fieldlength=512 -p dataintegrity=true
+    -p insertstart=3495250 -p insertcount=3495250
+
+  - >-
+    bin/ycsb load dynamodb -P workloads/workloadc -threads 80 -p recordcount=6990500
+    -p fieldcount=10 -p fieldlength=512 -p dataintegrity=true
+    -p insertstart=0 -p insertcount=3495250 -p table=usertable_no_lwt
+
+  - >-
+    bin/ycsb load dynamodb -P workloads/workloadc -threads 80 -p recordcount=6990500
+    -p fieldcount=10 -p fieldlength=512 -p dataintegrity=true
+    -p insertstart=3495250 -p insertcount=3495250 -p table=usertable_no_lwt
+
+stress_cmd: [
+  # with lwt table
+  "bin/ycsb run dynamodb -P workloads/workloadc -threads 20 -p readproportion=0.5 -p updateproportion=0.5 -p recordcount=6990500 -p fieldcount=10 -p fieldlength=512 -p operationcount=200200300 -p dataintegrity=true -p maxexecutiontime=10800",
+  # no lwt table
+  "bin/ycsb run dynamodb -P workloads/workloadc -threads 20 -p readproportion=0.5 -p updateproportion=0.5 -p recordcount=6990500 -p fieldcount=10 -p fieldlength=512 -p operationcount=200200300 -p dataintegrity=true -p table=usertable_no_lwt -p maxexecutiontime=10800",
+]
+
+round_robin: true
+n_db_nodes: [3, 3]
+sizing_db:
+  vcpu: '>=2'
+  memory: '>=16'
+  local_disk_gb: '>=350'  # ~80% of i8g.large's 468GB; cluster is small (~50GB), doesn't need a bigger machine
+n_loaders: [2, 2]
+
+rack_aware_loader: true
+region_aware_loader: true
+simulated_racks: 0
+
+nemesis_class_name: 'SisyphusMonkey'
+nemesis_seed: 6
+nemesis_during_prepare: false
+
+user_prefix: 'alternator-3h-multidc'
+space_node_threshold: 64424
+
+alternator_port: 8080
+dynamodb_primarykey_type: HASH_AND_RANGE
+
+docker_network: 'ycsb_net'
+
+append_scylla_yaml:
+  # Needed because cluster has small amount of data (~50GB), which generates a lot of small (~100MB) tablets
+  # which hurt performance and cause timing (things take too much time) issues in the test. Workaround,
+  # problem is known to tablets team.
+  tablets_initial_scale_factor: 1
+
+grafana_screenshot_panels:
+  - dashboard_title: "Alternator"

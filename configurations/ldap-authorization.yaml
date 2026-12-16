@@ -1,0 +1,3 @@
+use_ldap: true
+ldap_server_type: 'openldap'
+use_ldap_authorization: true

@@ -1,0 +1,15 @@
+test_duration: 240
+
+sizing_db:  # no OCI match (DenseIO min 16 vCPUs)
+  vcpu: 2
+  memory: '>=16'
+sizing_loader:
+  vcpu: 2
+  memory: '>=4'
+
+n_db_nodes: 3
+n_loaders: 2
+
+mgmt_prepare_snapshot_size: 100  # GB
+
+user_prefix: manager-helper

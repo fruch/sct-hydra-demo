@@ -1,0 +1,64 @@
+test_metadata:
+  description: >-
+    Kafka CDC source-connector test: a single-node cluster with a CDC-enabled table (created with
+    tablets disabled, since CDC does not support them yet) is written to with cassandra-stress while a
+    KafkaCDCReaderThread verifies that every key reaches the Kafka topic through the
+    scylla-cdc-source-connector. Runs on both AWS and Docker.
+  test_type: longevity
+  tier: sanity
+  duration_class: short
+  supported_backends:
+    - aws
+    - docker
+  stress_tools:
+    - cassandra-stress
+  workload: write
+  nemesis_labels:
+    - NoOpMonkey
+  features:
+    - cdc
+  team_ownership: scylladb/testing-infrastructure
+
+test_duration: 60
+# CDC log cannot be created for a table if keyspace uses tablets (issue scylladb/scylladb#16317).
+# Creating keyspace with tablets disabled until the issues is fixed
+pre_create_keyspace: [
+  "CREATE KEYSPACE IF NOT EXISTS keyspace1 WITH REPLICATION = {'class' : 'NetworkTopologyStrategy', 'replication_factor': 1 } AND tablets = {'enabled': false};",
+  "CREATE TABLE IF NOT EXISTS keyspace1.standard1 (key blob PRIMARY KEY, \"C0\" blob, \"C1\" blob, \"C2\" blob, \"C3\" blob, \"C4\" blob) WITH  cdc = {'enabled': true, 'preimage': false, 'postimage': true, 'ttl': 600}"
+]
+
+stress_cmd: ["cassandra-stress write cl=ONE n=1000 -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=1)' -mode cql3 native -rate threads=10 -pop seq=1..10000000 -log interval=5",
+             "python_thread -thread=KafkaCDCReaderThread -read_number_of_key=1000"]
+
+n_loaders: 1
+n_db_nodes: 1
+
+instance_type_runner: c7i.2xlarge
+sizing_db:
+  vcpu: 2
+  memory: '>=16'
+  arch: x86_64
+
+nemesis_class_name: 'NoOpMonkey'
+nemesis_interval: 1
+nemesis_filter_seeds: false
+
+user_prefix: 'kafka'
+use_mgmt: false
+
+docker_network: 'kafka-stack-docker-compose_default'
+
+kafka_backend: 'localstack'
+
+kafka_connectors:
+  - source: 'hub:scylladb/scylla-cdc-source-connector:1.1.2'
+    name: "QuickstartConnector"
+    config:
+      "connector.class": "com.scylladb.cdc.debezium.connector.ScyllaConnector"
+      "scylla.name": "SCTConnectorNamespace"
+      "scylla.table.names": 'keyspace1.standard1'
+      "key.converter": 'org.apache.kafka.connect.json.JsonConverter'
+      "value.converter": 'org.apache.kafka.connect.json.JsonConverter'
+      "key.converter.schemas.enable": true
+      "value.converter.schemas.enable": true
+      "auto.create.topics.enable": true

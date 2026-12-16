@@ -1,0 +1,81 @@
+test_metadata:
+  description: >-
+    Alternator longevity test of about 3 hours of load on a 6-node cluster with SisyphusMonkey.
+    YCSB runs 50/50 read and update on an LWT table and a non-LWT table, while cassandra-stress
+    runs CQL write and read workloads at QUORUM on the same cluster.
+  test_type: longevity
+  tier: release
+  duration_class: medium
+  supported_backends:
+    - aws
+  stress_tools:
+    - cassandra-stress
+    - ycsb
+  workload: alternator
+  team_ownership: scylladb/alternator
+
+test_duration: 360
+prepare_write_cmd:
+  - >-
+    bin/ycsb load dynamodb -P workloads/workloadc -threads 80 -p recordcount=6990500
+    -p fieldcount=10 -p fieldlength=512 -p dataintegrity=true
+    -p insertstart=0 -p insertcount=3495250
+
+  - >-
+    bin/ycsb load dynamodb -P workloads/workloadc -threads 80 -p recordcount=6990500
+    -p fieldcount=10 -p fieldlength=512 -p dataintegrity=true
+    -p insertstart=3495250 -p insertcount=3495250
+
+  - >-
+    bin/ycsb load dynamodb -P workloads/workloadc -threads 80 -p recordcount=6990500
+    -p fieldcount=10 -p fieldlength=512 -p dataintegrity=true
+    -p insertstart=0 -p insertcount=3495250 -p table=usertable_no_lwt
+
+  - >-
+    bin/ycsb load dynamodb -P workloads/workloadc -threads 80 -p recordcount=6990500
+    -p fieldcount=10 -p fieldlength=512 -p dataintegrity=true
+    -p insertstart=3495250 -p insertcount=3495250 -p table=usertable_no_lwt
+
+  - cassandra-stress write cl=QUORUM n=6990500 -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode cql3 native -rate threads=80 -pop seq=1..6990500 -col 'n=FIXED(10) size=FIXED(512)' -log interval=5
+
+stress_cmd: [
+  "cassandra-stress write cl=QUORUM duration=180m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode cql3 native -rate threads=20 -pop seq=1..6990500 -col 'n=FIXED(10) size=FIXED(512)' -log interval=5",
+  "cassandra-stress read  cl=QUORUM duration=180m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode cql3 native -rate threads=20 -pop seq=1..6990500 -col 'n=FIXED(10) size=FIXED(512)' -log interval=5",
+  # with lwt table
+  "bin/ycsb run dynamodb -P workloads/workloadc -threads 20 -p readproportion=0.5 -p updateproportion=0.5 -p recordcount=6990500 -p fieldcount=10 -p fieldlength=512 -p operationcount=200200300 -p dataintegrity=true -p maxexecutiontime=10800",
+  # no lwt table
+  "bin/ycsb run dynamodb -P workloads/workloadc -threads 20 -p readproportion=0.5 -p updateproportion=0.5 -p recordcount=6990500 -p fieldcount=10 -p fieldlength=512 -p operationcount=200200300 -p dataintegrity=true -p table=usertable_no_lwt -p maxexecutiontime=10800",
+]
+
+round_robin: true
+
+n_loaders: 4
+sizing_db:
+  vcpu: 16
+  # OCI DenseIO.E5 at 16 vCPUs provides only 96 GB (12 GB/OCPU fixed ratio).
+  # Lowered from >=128 to >=96 so OCI can match; other clouds still pick >=128 naturally.
+  memory: '>=96'
+  local_disk_gb: '>=3000'  # ~80% of i4i.4xlarge's 3750GB
+  # arch pinned: this config backs the AWS sanity trigger job, whose AMI is supplied by id (x86_64)
+  arch: x86_64
+n_db_nodes: 6
+
+nemesis_class_name: 'SisyphusMonkey'
+nemesis_during_prepare: false
+
+user_prefix: 'alternator-3h'
+space_node_threshold: 64424
+
+alternator_port: 8080
+dynamodb_primarykey_type: HASH_AND_RANGE
+
+docker_network: 'ycsb_net'
+
+append_scylla_yaml:
+  # Needed because cluster has small amount of data (~50GB), which generates a lot of small (~100MB) tablets
+  # which hurt performance and cause timing (things take too much time) issues in the test. Workaround,
+  # problem is known to tablets team.
+  tablets_initial_scale_factor: 1
+
+grafana_screenshot_panels:
+  - dashboard_title: "Alternator"

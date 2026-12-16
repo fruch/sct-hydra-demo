@@ -1,0 +1,10 @@
+xcloud_scaling_config:
+  instanceFamilies:
+    - i8g
+  mode: xcloud
+  policies:
+    storage:
+      min: 0
+      targetUtilization: 0.8
+    vcpu:
+      min: 0

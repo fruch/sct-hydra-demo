@@ -1,0 +1,71 @@
+aws:
+  bucket: "manager-backup-tests-permanent-snapshots-{region}"
+  confirmation_stress_template: "cassandra-stress read cl=QUORUM n={num_of_rows} -schema 'keyspace={keyspace_name} replication(strategy=NetworkTopologyStrategy,replication_factor=3) compaction(strategy=IncrementalCompactionStrategy)' -mode cql3 native -rate threads=50 -col 'size=FIXED(1024) n=FIXED(1)' -pop seq={sequence_start}..{sequence_end}"
+  snapshots_sizes:
+    5:
+      number_of_rows: 5242880
+      expected_timeout: 1800  # 30 minutes
+      snapshots:
+        us-east-1:
+          sm_20260917110855UTC:
+            keyspace_name: "ks_5gb_ics_quorum_1024_1_2026_1_13"
+            scylla_version: "2026.1.13"
+            number_of_nodes: 3
+            # Recording cluster_id which is required for snapshots cleanup from the bucket in the future
+            cluster_id: "d441190c-ce66-497a-947e-319ebff5b300"
+        eu-west-1:
+          sm_20260917120746UTC:
+            keyspace_name: "ks_5gb_ics_quorum_1024_1_2026_1_13"
+            scylla_version: "2026.1.13"
+            number_of_nodes: 3
+            cluster_id: "861f79c3-c3ea-4566-b388-f09bb26fb63d"
+        eu-north-1:
+          sm_20260917131103UTC:
+            keyspace_name: "ks_5gb_ics_quorum_1024_1_2026_1_13"
+            scylla_version: "2026.1.13"
+            number_of_nodes: 3
+            cluster_id: "12d72997-6f21-4374-a495-1a69dc42a0bd"
+    10:
+      number_of_rows: 10485760
+      expected_timeout: 3600  # 60 minutes
+      snapshots:
+        us-east-1:
+          sm_20260917115150UTC:
+            keyspace_name: "ks_10gb_ics_quorum_1024_1_2026_1_13"
+            scylla_version: "2026.1.13"
+            number_of_nodes: 3
+            cluster_id: "8afb0b22-c38a-4301-b207-c67a9629b899"
+        eu-west-1:
+          sm_20260917120822UTC:
+            keyspace_name: "ks_10gb_ics_quorum_1024_1_2026_1_13"
+            scylla_version: "2026.1.13"
+            number_of_nodes: 3
+            cluster_id: "2e591e64-a185-4066-81b9-5deccf549444"
+        eu-north-1:
+          sm_20260917131221UTC:
+            keyspace_name: "ks_10gb_ics_quorum_1024_1_2026_1_13"
+            scylla_version: "2026.1.13"
+            number_of_nodes: 3
+            cluster_id: "be684d77-53e4-4434-be59-9870ee117962"
+    100:
+      number_of_rows: 104857600
+      expected_timeout: 18000  # 300 minutes
+      snapshots:
+        us-east-1:
+          sm_20260917120847UTC:
+            keyspace_name: "ks_100gb_ics_quorum_1024_1_2026_1_13"
+            scylla_version: "2026.1.13"
+            number_of_nodes: 3
+            cluster_id: "663f6189-7ecc-44e0-85dd-3e37f846ff83"
+        eu-west-1:
+          sm_20260917124728UTC:
+            keyspace_name: "ks_100gb_ics_quorum_1024_1_2026_1_13"
+            scylla_version: "2026.1.13"
+            number_of_nodes: 3
+            cluster_id: "90a930ac-a16d-4c0e-9465-d04fa2bd916b"
+        eu-north-1:
+          sm_20260917135330UTC:
+            keyspace_name: "ks_100gb_ics_quorum_1024_1_2026_1_13"
+            scylla_version: "2026.1.13"
+            number_of_nodes: 3
+            cluster_id: "8af39702-bae7-4951-a0e9-4a4f221ca25c"

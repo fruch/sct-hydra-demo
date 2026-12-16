@@ -1,0 +1,17 @@
+# Jobs to disable when create-test-release-jobs runs for scylla-master.
+# These are replaced by the centralized trigger matrix system.
+# See: configurations/triggers/*.yaml and vars/triggerMatrixPipeline.groovy
+
+jobs:
+  - name: "perf-regression-trigger"
+    reason: "Replaced by perf-regression-matrix-trigger using triggerMatrixPipeline (configurations/triggers/perf-regression.yaml)"
+  - name: "tier1-custom-time-trigger"
+    reason: "Replaced by oss/sct_triggers/tier1-trigger using triggerMatrixPipeline (configurations/triggers/tier1.yaml)"
+  - name: "weekly-master-images-rolling-upgrades-trigger"
+    reason: "Replaced by oss/sct_triggers/rolling-upgrade-trigger using triggerMatrixPipeline (configurations/triggers/rolling-upgrade.yaml)"
+  - name: "sct-agent-weekly-trigger"
+    reason: "Weekly sct-agent longevity is costly and should not run on a schedule; run on-demand via longevity/longevity-10gb-3h-agent-test"
+  - name: "platform-migration-weekly-trigger"
+    reason: "Weekly platform migration passes steadily and should not run on a schedule; run on-demand via platform-migration/platform-migration-50perc-batched-test"
+  - name: "xcloud-weekly-provisioning-trigger"
+    reason: "Weekly Scylla Cloud 1h longevity mostly repeats longevity-scylla-cloud-sanity-30m-test, which configurations/triggers/xcloud.yaml schedules. Run it on demand with longevity/longevity-scylla-cloud-5gb-1h-test"

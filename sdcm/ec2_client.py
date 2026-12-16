@@ -1,0 +1,417 @@
+import base64
+import datetime
+import logging
+import time
+from typing import Sequence
+
+import boto3
+from botocore.exceptions import ClientError, NoRegionError
+from mypy_boto3_ec2 import EC2Client, EC2ServiceResource
+from mypy_boto3_ec2.service_resource import Instance
+from mypy_boto3_ec2.type_defs import TagSpecificationTypeDef
+
+from sdcm.provision.aws.capacity_reservation import SCTCapacityReservation
+from sdcm.provision.aws.dedicated_host import SCTDedicatedHosts
+from sdcm.provision.aws.utils import provision_ec2_fleet, terminate_instances_by_id
+from sdcm.test_config import TestConfig
+from sdcm.utils.aws_utils import tags_as_ec2_tags
+from sdcm.utils.common import list_placement_groups_aws
+from sdcm.utils.decorators import retrying
+
+LOGGER = logging.getLogger(__name__)
+
+STATUS_FULFILLED = "fulfilled"
+SPOT_STATUS_UNEXPECTED_ERROR = "error"
+SPOT_PRICE_TOO_LOW = "price-too-low"
+FLEET_LIMIT_EXCEEDED_ERROR = "spotInstanceCountLimitExceeded"
+SPOT_CAPACITY_NOT_AVAILABLE_ERROR = "capacity-not-available"
+MAX_SPOT_EXCEEDED_ERROR = "MaxSpotInstanceCountExceeded"
+REQUEST_TIMEOUT = 300
+
+
+class GetSpotPriceHistoryError(Exception):
+    pass
+
+
+class CreateSpotInstancesError(Exception):
+    pass
+
+
+class GetInstanceByPrivateIpError(Exception):
+    pass
+
+
+class GetPlacementGroupError(Exception):
+    pass
+
+
+class CreateEC2ClientNoRegionError(NoRegionError):
+    pass
+
+
+class CreateSpotFleetError(ClientError):
+    pass
+
+
+class EC2ClientWrapper:
+    def __init__(self, timeout=REQUEST_TIMEOUT, region_name=None):
+        self._client = self._get_ec2_client(region_name)
+        self._resource: EC2ServiceResource = boto3.resource("ec2", region_name=region_name)
+        self.region_name = region_name
+        self._timeout = timeout  # request timeout in seconds
+        self._wait_interval = 5  # seconds
+
+    def _get_ec2_client(self, region_name=None) -> EC2Client:
+        try:
+            return boto3.client(service_name="ec2", region_name=region_name)
+        except NoRegionError as err:
+            if not region_name:
+                raise CreateEC2ClientNoRegionError() from err
+            # next class instance could be created without region_name parameter
+            boto3.setup_default_session(region_name=region_name)
+            return self._get_ec2_client()
+
+    def _request_spot_instance(  # noqa: PLR0913
+        self,
+        instance_type,
+        image_id,
+        region_name,
+        network_if,
+        key_pair="",
+        user_data="",
+        count=1,
+        duration=0,
+        request_type="one-time",
+        block_device_mappings=None,
+        aws_instance_profile=None,
+        placement_group_name=None,
+        tag_specifications=Sequence[TagSpecificationTypeDef],
+    ):
+        """
+        Create a spot instance request
+        :return: list of request id-s
+        """
+        params = dict(
+            DryRun=False,
+            InstanceCount=count,
+            Type=request_type,
+            LaunchSpecification={
+                "ImageId": image_id,
+                "InstanceType": instance_type,
+                "NetworkInterfaces": network_if,
+            },
+            ValidUntil=datetime.datetime.now() + datetime.timedelta(minutes=self._timeout / 60 + 5),
+            TagSpecifications=tag_specifications,
+        )
+        self.add_placement_group_name_param(params["LaunchSpecification"], placement_group_name)
+        if aws_instance_profile:
+            params["LaunchSpecification"]["IamInstanceProfile"] = {"Name": aws_instance_profile}
+        LOGGER.debug("block_device_mappings: %s", block_device_mappings)
+        if block_device_mappings:
+            params["LaunchSpecification"]["BlockDeviceMappings"] = block_device_mappings
+        if not duration:
+            params.update({"AvailabilityZoneGroup": region_name})
+        if key_pair:
+            params["LaunchSpecification"].update({"KeyName": key_pair})
+        if user_data:
+            params["LaunchSpecification"].update({"UserData": self._encode_user_data(user_data)})
+
+        LOGGER.info("Sending spot request with params: %s", params)
+        resp = self._client.request_spot_instances(**params)
+
+        request_ids = [req["SpotInstanceRequestId"] for req in resp["SpotInstanceRequests"]]
+        LOGGER.debug("Spot requests: %s", request_ids)
+        return request_ids
+
+    def _is_request_fulfilled(self, request_ids):
+        """Check request status"""
+        resp = self._client.describe_spot_instance_requests(SpotInstanceRequestIds=request_ids)
+        for req in resp["SpotInstanceRequests"]:
+            if req["Status"]["Code"] != STATUS_FULFILLED or req["State"] != "active":
+                if req["Status"]["Code"] in [SPOT_PRICE_TOO_LOW, SPOT_CAPACITY_NOT_AVAILABLE_ERROR]:
+                    return False, req["Status"]["Code"]
+                return False, resp
+        return True, resp
+
+    def _wait_for_request_done(self, request_ids):
+        """
+        Wait for spot requests fulfilled
+        :param request_ids: spot request id-s
+        :return: list of spot instance id-s
+        """
+        LOGGER.info("Waiting for spot instances...")
+        timeout = 0
+        status = False
+        while not status and timeout < self._timeout:
+            time.sleep(self._wait_interval)
+            status, resp = self._is_request_fulfilled(request_ids)
+            LOGGER.debug("%s: [%s] - %s", request_ids, status, resp)
+            if not status and resp in [SPOT_PRICE_TOO_LOW, SPOT_CAPACITY_NOT_AVAILABLE_ERROR]:
+                break
+            timeout += self._wait_interval
+        if not status:
+            self._client.cancel_spot_instance_requests(SpotInstanceRequestIds=request_ids)
+            return [], resp
+        return [req["InstanceId"] for req in resp["SpotInstanceRequests"]], resp
+
+    def _is_fleet_request_fulfilled(self, request_id):
+        """Check fleet request status"""
+        resp = self._client.describe_spot_fleet_requests(SpotFleetRequestIds=[request_id])
+        for req in resp["SpotFleetRequestConfigs"]:
+            if (
+                req["SpotFleetRequestState"] != "active"
+                or "ActivityStatus" not in req
+                or req["ActivityStatus"] != STATUS_FULFILLED
+            ):
+                if "ActivityStatus" in req and req["ActivityStatus"] == SPOT_STATUS_UNEXPECTED_ERROR:
+                    current_time = datetime.datetime.now().timetuple()
+                    search_start_time = datetime.datetime(
+                        current_time.tm_year, current_time.tm_mon, current_time.tm_mday
+                    )
+                    resp = self._client.describe_spot_fleet_request_history(
+                        SpotFleetRequestId=request_id, StartTime=search_start_time, MaxResults=10
+                    )
+                    LOGGER.debug("Fleet request error history: %s", resp)
+                    errors = [i["EventInformation"]["EventSubType"] for i in resp["HistoryRecords"]]
+                    for error in [FLEET_LIMIT_EXCEEDED_ERROR, SPOT_CAPACITY_NOT_AVAILABLE_ERROR]:
+                        if error in errors:
+                            return False, error
+                return False, resp
+        return True, resp
+
+    @staticmethod
+    def _encode_user_data(user_data):
+        return base64.b64encode(user_data.encode("utf-8")).decode("ascii")
+
+    def get_instance(self, instance_id: str) -> Instance:
+        """
+        Get instance object by id
+        :param instance_id: instance id
+        :return: EC2.Instance object
+        """
+        instance = self._resource.Instance(id=instance_id)
+        return instance
+
+    @retrying(n=5, sleep_time=10, allowed_exceptions=(ClientError,), message="Waiting for instance is available")
+    def add_tags(self, instance_ids: list[str] | list[Instance] | str | Instance, tags: dict = None) -> None:
+        """Add tags to instances"""
+        if not isinstance(instance_ids, list):
+            instance_ids = [instance_ids]
+        instance_ids = [
+            instance_or_id if isinstance(instance_or_id, str) else instance_or_id.instance_id
+            for instance_or_id in instance_ids
+        ]
+        tags = tags_as_ec2_tags(tags) if tags else []
+        tags += tags_as_ec2_tags(TestConfig().common_tags())
+        self._client.create_tags(Resources=instance_ids, Tags=tags)
+
+    def create_spot_instances(
+        self,
+        instance_type,
+        image_id,
+        region_name,
+        network_if,
+        key_pair="",
+        user_data="",  # noqa: PLR0913
+        count=1,
+        duration=0,
+        block_device_mappings=None,
+        aws_instance_profile=None,
+        placement_group_name=None,
+        tag_specifications=Sequence[TagSpecificationTypeDef],
+    ):
+        """
+        Create spot instances
+
+        :param instance_type: instance type
+        :param image_id: image id
+        :param region_name: availability zone name
+        :param network_if: network interfaces
+        :param key_pair: user credentials
+        :param user_data: user data to be passed to instances
+        :param count: number of instances to launch
+        :param duration: (optional) instance life time in minutes(multiple of 60)
+        :param aws_instance_profile: instance profile granting access to S3 objects
+        :param placement_group_name: to create instances in the placement group
+        :param block_device_mappings: block device mappings for the instance
+        :param tag_specifications: tags to be added to the instances
+
+        :return: list of instance id-s
+        """
+        assert tag_specifications, "Tag specifications is a must for all instances creation api"
+
+        # Ensure tags are applied to correct resource type
+        tag_specifications[0]["ResourceType"] = "spot-instances-request"
+
+        request_ids = self._request_spot_instance(
+            instance_type,
+            image_id,
+            region_name,
+            network_if,
+            key_pair,
+            user_data,
+            count,
+            duration,
+            block_device_mappings=block_device_mappings,
+            aws_instance_profile=aws_instance_profile,
+            placement_group_name=placement_group_name,
+            tag_specifications=tag_specifications,
+        )
+        instance_ids, resp = self._wait_for_request_done(request_ids)
+
+        if not instance_ids:
+            raise CreateSpotInstancesError("Failed to get spot instances: %s" % resp)
+
+        LOGGER.info("Spot instances: %s", instance_ids)
+        for ind, instance_id in enumerate(instance_ids):
+            self.add_tags(instance_id, {"Name": f"spot_{instance_id}_{ind}"})
+
+        self._client.cancel_spot_instance_requests(SpotInstanceRequestIds=request_ids)
+
+        instances = [self.get_instance(instance_id) for instance_id in instance_ids]
+        return instances
+
+    def create_spot_fleet(  # noqa: PLR0913
+        self,
+        instance_type,
+        image_id,
+        region_name,
+        network_if,
+        key_pair="",
+        user_data="",
+        count=3,
+        block_device_mappings=None,
+        aws_instance_profile=None,
+        placement_group_name=None,
+        tag_specifications=Sequence[TagSpecificationTypeDef],
+        alternative_instance_types=None,
+        allow_partial=False,
+    ):
+        """Create `count` spot instances in one AZ through EC2 Fleet, in all-or-nothing batches.
+
+        Args:
+            instance_type: Preferred instance type.
+            image_id: AMI id.
+            region_name: Availability zone name.
+            network_if: Network interfaces.
+            key_pair: Name of the key pair to log in with.
+            user_data: User data passed to the instances.
+            count: Number of instances to launch.
+            block_device_mappings: Block device mappings of the instances.
+            aws_instance_profile: Instance profile granting access to S3 objects.
+            placement_group_name: Placement group to create the instances in.
+            tag_specifications: Tags added to the instances.
+            alternative_instance_types: Interchangeable instance types EC2 Fleet may use, at a lower priority,
+                when the preferred type's spot pool can't take the whole request.
+            allow_partial: Return the instances the AZ could launch when it runs out of capacity, possibly none, for
+                the caller to launch the rest in another AZ.
+
+        Returns:
+            The launched EC2.Instance objects: all `count` of them, or fewer with `allow_partial`.
+
+        Raises:
+            CreateSpotFleetError: If EC2 Fleet can't launch all `count` instances and `allow_partial` isn't set;
+                whatever it launched is terminated first.
+        """
+        assert tag_specifications, "Tag specifications is a must for all instances creation api"
+        instance_tags = tag_specifications[0]["Tags"]
+        instance_parameters = {
+            "ImageId": image_id,
+            "NetworkInterfaces": network_if,
+            "Placement": {"AvailabilityZone": region_name},
+            "TagSpecifications": [{"ResourceType": "instance", "Tags": instance_tags}],
+        }
+        self.add_placement_group_name_param(instance_parameters, placement_group_name)
+        if aws_instance_profile:
+            instance_parameters["IamInstanceProfile"] = {"Name": aws_instance_profile}
+        if key_pair:
+            instance_parameters["KeyName"] = key_pair
+        if user_data:
+            instance_parameters["UserData"] = self._encode_user_data(user_data)
+        if block_device_mappings:
+            instance_parameters["BlockDeviceMappings"] = block_device_mappings
+
+        instance_ids = provision_ec2_fleet(
+            region_name=self.region_name,
+            instance_parameters=instance_parameters,
+            instance_types=list(dict.fromkeys([instance_type, *(alternative_instance_types or [])])),
+            count=count,
+            # the fleet and its launch template carry the instances' tags (minus the per-node Name), so
+            # clean-resources finds a template left behind by a killed provisioning process (SCT-779)
+            resource_tags=[tag for tag in instance_tags if tag["Key"] != "Name"],
+        )
+        if len(instance_ids) < count and not allow_partial:
+            if instance_ids:
+                terminate_instances_by_id(region_name=self.region_name, instance_ids=instance_ids)
+            raise CreateSpotFleetError(
+                error_response={
+                    "Error": {
+                        "Code": SPOT_CAPACITY_NOT_AVAILABLE_ERROR,
+                        "Message": f"EC2 Fleet could not launch {count} spot instances in {region_name}",
+                    }
+                },
+                operation_name="create_spot_fleet",
+            )
+
+        if not instance_ids:
+            return []
+        LOGGER.info("Spot instances: %s", instance_ids)
+        try:
+            for ind, instance_id in enumerate(instance_ids):
+                self.add_tags(instance_id, {"Name": f"spot_fleet_{instance_id}_{ind}"})
+            return [self.get_instance(instance_id) for instance_id in instance_ids]
+        except Exception:
+            # The caller never sees these instances, so it can neither adopt nor terminate them.
+            terminate_instances_by_id(region_name=self.region_name, instance_ids=instance_ids)
+            raise
+
+    def terminate_instances(self, instance_ids):
+        """Terminate instances"""
+        self._client.terminate_instances(InstanceIds=instance_ids)
+
+    def get_subnet_info(self, subnet_id):
+        resp = self._client.describe_subnets(SubnetIds=[subnet_id])
+        return [subnet for subnet in resp["Subnets"] if subnet["SubnetId"] == subnet_id][0]
+
+    def get_instance_by_private_ip(self, private_ip):
+        """
+        Find instance by private IP address
+        :param private_ip: private IP address
+        :return: EC2.Instance object
+        """
+        instances = self._client.describe_instances(Filters=[{"Name": "private-ip-address", "Values": [private_ip]}])
+        if not instances["Reservations"]:
+            raise GetInstanceByPrivateIpError("Cannot find instance by private ip: %s" % private_ip)
+
+        return self.get_instance(instances["Reservations"][0]["Instances"][0]["InstanceId"])
+
+    def add_placement_group_name_param(self, boto3_params, placement_group_name):
+        if placement_group_name:
+            placement_group_tags = {"Name": placement_group_name}
+            list_placement_groups = list_placement_groups_aws(placement_group_tags, self.region_name)
+            if list_placement_groups:
+                if len(list_placement_groups) == 1:
+                    LOGGER.info("use placement group name: %s", placement_group_name)
+                    if "Placement" not in boto3_params:
+                        boto3_params["Placement"] = {}
+                    boto3_params["Placement"]["GroupName"] = placement_group_name
+                else:
+                    error_message = f"more than one placement group with tags {placement_group_tags} found: \n {list_placement_groups}"
+                    raise GetPlacementGroupError(error_message)
+            else:
+                error_message = (
+                    f"use_placement_group param is true but no placement group with tags {placement_group_tags} found"
+                )
+                raise GetPlacementGroupError(error_message)
+
+    @staticmethod
+    def add_capacity_reservation_param(boto3_params, availability_zone):
+        if cr_id := SCTCapacityReservation.reservations.get(availability_zone).get(boto3_params["InstanceType"]):
+            boto3_params["CapacityReservationSpecification"] = {
+                "CapacityReservationTarget": {"CapacityReservationId": cr_id}
+            }
+
+    @staticmethod
+    def add_host_id_param(boto3_params, availability_zone):
+        if host_id := SCTDedicatedHosts.get_host(availability_zone, boto3_params["InstanceType"]):
+            boto3_params["Placement"] = {**boto3_params.get("Placement", {}), "HostId": host_id}

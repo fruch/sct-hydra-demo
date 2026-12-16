@@ -1,0 +1,49 @@
+test_metadata:
+  description: >-
+    Longevity test running a scylla-bench timeseries write/read workload against a
+    TimeWindowCompactionStrategy table with immediate tombstone GC for ~3 hours on a 6-node single-
+    DC cluster with SisyphusMonkey nemesis.
+  test_type: longevity
+  tier: ondemand
+  duration_class: short
+  supported_backends:
+    - aws
+  stress_tools:
+    - scylla-bench
+  workload: mixed
+  features:
+    - twcs
+    - tombstone-gc
+  team_ownership: scylladb/storage-qa
+
+test_duration: 210
+
+stress_cmd: ["scylla-bench -workload=timeseries -mode=write -replication-factor=3 -partition-count=4000 -clustering-row-count=10000 -clustering-row-size=200 -concurrency=100 -rows-per-request=1 -start-timestamp=SET_WRITE_TIMESTAMP -connection-count 100 -max-rate 30000 --timeout 120s -retry-number=30 -retry-interval=80ms,1s -duration=170m"]
+# write-rate with timeseries workload for read mode
+# calculated from timeseries workload for write mode by formula:
+# write-rate = -max-rate / -concurrency = 30000 / 150 = 200
+stress_read_cmd: [
+    "scylla-bench -workload=timeseries -mode=read -partition-count=4000 -concurrency=100 -replication-factor=3 -clustering-row-count=10000 -clustering-row-size=200  -rows-per-request=1 -start-timestamp=GET_WRITE_TIMESTAMP -write-rate 300 -distribution hnormal --connection-count 100 -retry-number=30 -retry-interval=80ms,1s -duration=170m",
+    "scylla-bench -workload=timeseries -mode=read -partition-count=4000 -concurrency=100 -replication-factor=3 -clustering-row-count=10000 -clustering-row-size=200  -rows-per-request=1 -start-timestamp=GET_WRITE_TIMESTAMP -write-rate 300 -distribution uniform --connection-count 100 -retry-number=30 -retry-interval=80ms,1s -duration=170m"
+    ]
+
+n_db_nodes: 6
+n_loaders: 3
+
+round_robin: true
+sizing_db:  # no OCI match (DenseIO min 16 vCPUs)
+  vcpu: 8
+  memory: '>=64'
+  arch: x86_64
+  local_disk_gb: '>=1500'
+
+nemesis_class_name: 'SisyphusMonkey'
+# the table is created with TWCS and a TTL by TWCSLongevityTest; keep them for the whole run
+nemesis_selector: 'not ModifyTableCompactionMonkey and not ModifyTableDefaultTimeToLiveMonkey and not ModifyTableTwcsWindowSizeMonkey'
+nemesis_interval: 15
+nemesis_during_prepare: false
+space_node_threshold: 64424
+
+user_prefix: 'longevity-twcs-3h'
+
+post_prepare_cql_cmds: "ALTER TABLE scylla_bench.test WITH tombstone_gc = {'mode':'immediate'};"
