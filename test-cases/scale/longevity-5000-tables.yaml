@@ -1,0 +1,59 @@
+test_metadata:
+  description: >-
+    Schema-scale test with 5000 pre-created cassandra-stress user-profile tables on a single large
+    i4i.8xlarge node, driven in batch mode from 3 loaders with per-table metrics disabled and
+    SisyphusMonkey firing every 3 minutes. The cassandra-stress predecessor of the latte schema-scale
+    tests, run from the scale and raft suites.
+  test_type: scale
+  tier: tier2
+  duration_class: long
+  supported_backends:
+    - aws
+  stress_tools:
+    - cassandra-stress
+  workload: user-profile
+  nemesis_labels:
+    - SisyphusMonkey
+  team_ownership: scylladb/testing-infrastructure
+
+test_duration: 2520
+
+cs_duration: '20m'
+cs_user_profiles:
+    - scylla-qa-internal/cust_d/templated_tables_mv.yaml
+
+pre_create_schema: true
+
+user_profile_table_count: 5000
+add_cs_user_profiles_extra_tables: true
+batch_size: 100
+
+n_loaders: 3
+n_db_nodes: 1
+add_node_cnt: 5
+
+sizing_db:
+  vcpu: 32
+  # OCI DenseIO.E5 at 32 vCPUs provides only 192 GB (12 GB/OCPU fixed ratio).
+  # Lowered from >=256 to >=192 so OCI can match; other clouds still pick >=256 naturally.
+  memory: '>=192'
+sizing_loader:
+  vcpu: 32
+  memory: '>=64'
+sizing_monitor:
+  vcpu: 4
+  memory: '>=16'
+root_disk_size_monitor: 120
+root_disk_size_runner: 120
+
+user_prefix: 'long-5000-tables'
+cluster_health_check: true
+
+nemesis_class_name: 'SisyphusMonkey'
+nemesis_seed: 404
+# NOTE: health checks will take some time, so, don't add significant waiting in this part
+nemesis_interval: 3
+
+append_scylla_yaml:
+  # NOTE: https://github.com/scylladb/scylla-monitoring/issues/2429
+  enable_node_aggregated_table_metrics: false

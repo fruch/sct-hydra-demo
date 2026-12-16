@@ -1,0 +1,75 @@
+test_metadata:
+  description: >-
+    12-hour longevity test running two SisyphusMonkey nemesis threads in parallel,
+    one limited to topology changes and one to non-disruptive schema changes, on a
+    6-node, 3-rack cluster. Preloads ~30% of the node disk with cql-stress, then runs
+    cql-stress mixed read/write and scylla-bench read/write at QUORUM for 12 hours.
+    Validates schema propagation and cluster stability while nodes are added, removed,
+    replaced and decommissioned under load.
+  test_type: longevity
+  tier: tier1
+  duration_class: medium
+  supported_backends:
+    - aws
+  stress_tools:
+    - cql-stress-cassandra-stress
+    - scylla-bench
+  workload: mixed
+  features: []
+  team_ownership: scylladb/storage-qa
+
+# prepare ~50 + stress 720 + other teardown ~30 + scrub validator up to ~160 (timeout + waits) + margin ~30
+test_duration: 990
+
+stress_template_context:
+  fill_percent: 30
+  replication_factor: 3
+  col_count: 10
+  col_size_bytes: 256
+  row_size_bytes: "{{ col_count * col_size_bytes + 10 }}"  # + key
+  total_rows: "{{ ((effective_disk_size_bytes * db_node_count_per_dc * fill_percent) // 100 // replication_factor // row_size_bytes) | int }}"
+
+prepare_write_cmd:  [
+                     "cql-stress-cassandra-stress write cl=QUORUM n={{ total_rows }} -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor={{ replication_factor }})' -mode cql3 native -rate threads=80  -pop seq=1..{{ total_rows }} -col 'n=FIXED({{ col_count }}) size=FIXED({{ col_size_bytes }})' -log interval=10",
+                     "scylla-bench -workload=sequential -mode=write -replication-factor={{ replication_factor }} -partition-count=250 -clustering-row-count=1000 -clustering-row-size=uniform:1024..4096 -concurrency=10 -connection-count=10 -consistency-level=quorum -rows-per-request=5 -timeout=60s -retry-number=30 -retry-interval=500ms,1s",
+                    ]
+
+# Without a space amplification goal, ICS never compacts away stale copies of overwritten data
+post_prepare_cql_cmds: "ALTER TABLE keyspace1.standard1 WITH compaction = {'class': 'IncrementalCompactionStrategy', 'space_amplification_goal': '1.2'}"
+
+# Topology nemeses kill or restart a replica mid-read, and the coordinator then returns a
+# non-timeout read_failure (expected, SCYLLADB-1941). cql-stress retries it back to back and
+# aborts the whole benchmark, so count such errors and keep going. Data validation errors still
+# fail the test. Replace `-errors ignore` with bounded retries once cql-stress backs off between
+# retries (QATOOLS-121).
+stress_cmd: [
+             "cql-stress-cassandra-stress write cl=QUORUM duration=720m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor={{ replication_factor }})' -mode cql3 native -rate 'threads=40 throttle=20000/s' -pop 'dist=uniform(1..{{ total_rows }})' -col 'n=FIXED({{ col_count }}) size=FIXED({{ col_size_bytes }})' -errors ignore -log interval=10",
+             "cql-stress-cassandra-stress read  cl=QUORUM duration=720m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor={{ replication_factor }})' -mode cql3 native -rate 'threads=40 throttle=20000/s' -pop 'dist=uniform(1..{{ total_rows }})' -col 'n=FIXED({{ col_count }}) size=FIXED({{ col_size_bytes }})' -errors ignore -log interval=10",
+             "scylla-bench -workload=sequential -mode=write -replication-factor={{ replication_factor }} -partition-count=50 -clustering-row-count=1000 -partition-offset=11 -clustering-row-size=uniform:1024..4096  -concurrency=20  -connection-count=20  -consistency-level=quorum -rows-per-request=50 -timeout=60s -retry-number=30 -retry-interval=500ms,1s -iterations 0 -duration=700m -max-rate 1000",
+             "scylla-bench -workload=sequential -mode=read  -replication-factor={{ replication_factor }} -partition-count=50 -clustering-row-count=1000 -partition-offset=41 -clustering-row-size=uniform:1024..4096   -concurrency=20 -connection-count=20  -consistency-level=quorum -rows-per-request=50 -timeout=60s -retry-number=30 -retry-interval=500ms,1s -iterations 0 -duration=700m -max-rate 1000"
+             ]
+
+n_db_nodes: 6
+n_loaders: 2
+simulated_racks: 3
+
+sizing_db:  # no OCI match (DenseIO min 16 vCPUs)
+  vcpu: 4
+  memory: '>=32'
+
+nemesis_class_name: ['SisyphusMonkey', 'SisyphusMonkey']
+# keyspace1.standard1 gets ICS with space_amplification_goal 1.2 in post_prepare_cql_cmds; keep it for the whole run
+nemesis_selector: ["topology_changes", "schema_changes and not disruptive and not ModifyTableCompactionMonkey and not ToggleTableIcsMonkey"]
+nemesis_interval: 10
+nemesis_during_prepare: false
+
+user_prefix: 'longevity-parallel-topology-schema-12h'
+round_robin: true
+
+seeds_num: 3
+
+teardown_validators:
+  scrub:
+    enabled: true
+    # full scrub: ~30 min on a 330 GB node, ~2h on a 700 GB removenode/decommission drain target
+    timeout: 9000

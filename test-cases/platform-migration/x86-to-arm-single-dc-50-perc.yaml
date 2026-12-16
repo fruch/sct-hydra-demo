@@ -1,0 +1,59 @@
+test_metadata:
+  description: >-
+    Migrates a 6-node single-DC cluster filled to ~50% disk utilization (1.8B rows of
+    ~1KB at RF=3) from x86 to ARM (i8g.2xlarge) by adding target-platform nodes and
+    decommissioning the source nodes, all under a continuous QUORUM 9:1 read/write
+    cassandra-stress workload, with scylla-bench validation datasets
+    written before and re-read after the migration. This is the base of the
+    platform-migration suite and the only config here that runs standalone: it alone
+    defines instance_type_db_target, which the test requires. The other files in this
+    directory are overlays on it that select the migration mode (batched per-rack),
+    the topology (multi-DC), the dataset size (10-perc) or vnodes instead of tablets.
+  test_type: platform-migration
+  tier: tier1
+  duration_class: medium
+  supported_backends:
+    - aws
+  stress_tools:
+    - cassandra-stress
+    - scylla-bench
+  workload: mixed
+  features:
+    - tablets
+  team_ownership: scylladb/testing-infrastructure
+
+test_duration: 480
+
+sizing_db:  # no OCI match (DenseIO min 16 vCPUs)
+  vcpu: 8
+  memory: '>=64'
+  arch: x86_64
+instance_type_db_target: 'i8g.2xlarge'
+n_db_nodes: 6
+n_loaders: 2
+sizing_loader:
+  vcpu: 16
+  memory: '>=32'
+n_monitor_nodes: 1
+
+prepare_write_cmd: [
+  "cassandra-stress write cl=ONE n=900000000 -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode connectionsPerHost=8 cql3 native -rate threads=300 -col 'size=FIXED(1024) n=FIXED(1)' -pop seq=1..900000000",
+  "cassandra-stress write cl=ONE n=900000000 -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode connectionsPerHost=8 cql3 native -rate threads=300 -col 'size=FIXED(1024) n=FIXED(1)' -pop seq=900000001..1800000000"
+]
+
+stress_before_migration: "scylla-bench -workload=sequential -mode=write -replication-factor=3 -partition-count=800 -clustering-row-count=5555 -clustering-row-size=uniform:100..1024 -concurrency=5 -connection-count=5 -consistency-level=quorum -rows-per-request=10 -timeout=30s -validate-data"
+
+stress_cmd: [
+  "cassandra-stress mixed 'ratio(write=1,read=9)' cl=QUORUM duration=420m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode connectionsPerHost=8 cql3 native -rate threads=50 -col 'size=FIXED(1024) n=FIXED(1)' -pop seq=1..1800000000",
+  "cassandra-stress mixed 'ratio(write=1,read=9)' cl=QUORUM duration=420m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode connectionsPerHost=8 cql3 native -rate threads=50 -col 'size=FIXED(1024) n=FIXED(1)' -pop seq=1..1800000000"
+]
+
+verify_stress_after_migration: "scylla-bench -workload=sequential -mode=read -replication-factor=3 -partition-count=800 -clustering-row-count=5555 -clustering-row-size=uniform:100..1024 -concurrency=20 -connection-count=20 -consistency-level=one -rows-per-request=100 -timeout=30s -validate-data"
+
+append_scylla_yaml:
+  stream_throughput_outbound_megabits_per_sec: 800
+
+round_robin: true
+nemesis_class_name: 'NoOpMonkey'
+user_prefix: 'platform-migration'
+use_preinstalled_scylla: true

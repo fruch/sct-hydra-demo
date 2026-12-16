@@ -1,0 +1,30 @@
+test_duration: 240
+test_metadata:
+  description: >-
+    Streaming-features test measuring how capping compaction_throughput_mb_per_sec
+    at several fractions of measured disk write bandwidth affects write latency
+    and throughput versus an unlimited baseline; flags any missing improvement
+    via an InfoEvent. Compaction bandwidth adherence itself is verified via
+    monitoring dashboards, not asserted by this test.
+  test_type: features
+  tier: ondemand
+  duration_class: short
+  stress_tools:
+    - cassandra-stress
+  workload: write
+  team_ownership: scylladb/testing-infrastructure
+
+stress_cmd_w: "cassandra-stress write no-warmup cl=QUORUM n=20000000 -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3) compaction(strategy=SizeTieredCompactionStrategy)' -mode cql3 native -rate threads=150 -pop seq=1..20000000 -col 'n=FIXED(10) size=FIXED(256)' -log interval=5"
+
+n_db_nodes: 3
+n_loaders: 1
+
+instance_type_db: 'i4i.xlarge'
+instance_type_loader: 'c7i.large'
+instance_type_monitor: 't3.small'
+
+user_prefix: 'compaction-limit'
+append_scylla_yaml:
+  auto_snapshot: false
+
+use_mgmt: false

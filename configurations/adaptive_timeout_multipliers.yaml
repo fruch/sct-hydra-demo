@@ -1,0 +1,4 @@
+adaptive_timeout_multipliers:
+  decommission: 5
+  new_node: 5
+  remove_node: 5

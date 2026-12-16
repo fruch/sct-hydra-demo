@@ -1,0 +1,126 @@
+jenkinsfiles:
+  - path: "jenkins-pipelines/master-triggers/sct_triggers/performance/perf-simple-query-offline-installer-trigger-arm.jenkinsfile"
+    labels_selector: "pgo-arm"
+  - path: "jenkins-pipelines/master-triggers/sct_triggers/performance/perf-simple-query-offline-installer-trigger-x86.jenkinsfile"
+    labels_selector: "pgo-x86"
+
+# PGO offline installer trigger matrix — fires perf-simple-query jobs after PGO builds.
+#
+# Replaces:
+#   - vars/perfSimpleQueryOfflineInstallerTriggerX86.groovy
+#   - vars/perfSimpleQueryOfflineInstallerTriggerArm.groovy
+#
+# Triggered manually with unified_package URL from a completed PGO build.
+
+default_scylla_version: "master"
+
+defaults:
+  provision_type: "on_demand"
+  post_behavior_db_nodes: "destroy"
+  post_behavior_loader_nodes: "destroy"
+  post_behavior_monitor_nodes: "destroy"
+
+jobs:
+  # --- x86_64 microbenchmarks simple-query ---
+  - job_name: "/scylla-enterprise/perf-regression/scylla-enterprise-perf-simple-query-weekly-microbenchmark_x86_64"
+    backend: "aws"
+    wait: false
+    labels:
+      - "pgo-x86"
+    exclude_versions: []
+    params:
+      region: "us-east-1"
+      unified_package: "{unified_package}"
+      nonroot_offline_install: "false"
+      extra_environment_variables: "SCT_AMI_ID_DB_SCYLLA=resolve:ssm:/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id\nSCT_AMI_DB_SCYLLA_USER=ubuntu"
+
+  - job_name: "/scylla-enterprise/perf-regression/scylla-enterprise-perf-simple-query-weekly-microbenchmark_x86_64-write"
+    backend: "aws"
+    wait: false
+    labels:
+      - "pgo-x86"
+    exclude_versions: []
+    params:
+      region: "us-east-1"
+      unified_package: "{unified_package}"
+      nonroot_offline_install: "false"
+      extra_environment_variables: "SCT_AMI_ID_DB_SCYLLA=resolve:ssm:/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id\nSCT_AMI_DB_SCYLLA_USER=ubuntu"
+
+  # --- ARM64 microbenchmarks simple-query ---
+  - job_name: "/scylla-enterprise/perf-regression/scylla-enterprise-perf-simple-query-weekly-microbenchmark_arm64"
+    backend: "aws"
+    arch: "aarch64"
+    wait: false
+    labels:
+      - "pgo-arm"
+    exclude_versions: []
+    params:
+      region: "us-east-1"
+      unified_package: "{unified_package}"
+      nonroot_offline_install: "false"
+      extra_environment_variables: "SCT_AMI_ID_DB_SCYLLA=resolve:ssm:/aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id\nSCT_AMI_DB_SCYLLA_USER=ubuntu"
+
+  - job_name: "/scylla-enterprise/perf-regression/scylla-enterprise-perf-simple-query-weekly-microbenchmark_arm64-write"
+    backend: "aws"
+    arch: "aarch64"
+    wait: false
+    labels:
+      - "pgo-arm"
+    exclude_versions: []
+    params:
+      region: "us-east-1"
+      unified_package: "{unified_package}"
+      nonroot_offline_install: "false"
+      extra_environment_variables: "SCT_AMI_ID_DB_SCYLLA=resolve:ssm:/aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id\nSCT_AMI_DB_SCYLLA_USER=ubuntu"
+
+  # --- x86_64 microbenchmarks cql_raw ---
+  - job_name: "/scylla-enterprise/perf-regression/scylla-enterprise-perf-cql-raw-weekly-microbenchmark_x86_64"
+    backend: "aws"
+    wait: false
+    labels:
+      - "pgo-x86"
+    exclude_versions: []
+    params:
+      region: "us-east-1"
+      unified_package: "{unified_package}"
+      nonroot_offline_install: "false"
+      extra_environment_variables: "SCT_AMI_ID_DB_SCYLLA=resolve:ssm:/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id\nSCT_AMI_DB_SCYLLA_USER=ubuntu"
+
+  - job_name: "/scylla-enterprise/perf-regression/scylla-enterprise-perf-cql-raw-weekly-microbenchmark_x86_64-write"
+    backend: "aws"
+    wait: false
+    labels:
+      - "pgo-x86"
+    exclude_versions: []
+    params:
+      region: "us-east-1"
+      unified_package: "{unified_package}"
+      nonroot_offline_install: "false"
+      extra_environment_variables: "SCT_AMI_ID_DB_SCYLLA=resolve:ssm:/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id\nSCT_AMI_DB_SCYLLA_USER=ubuntu"
+
+  # --- ARM64 microbenchmarks cql_raw ---
+  - job_name: "/scylla-enterprise/perf-regression/scylla-enterprise-perf-cql-raw-weekly-microbenchmark_arm64"
+    backend: "aws"
+    arch: "aarch64"
+    wait: false
+    labels:
+      - "pgo-arm"
+    exclude_versions: []
+    params:
+      region: "us-east-1"
+      unified_package: "{unified_package}"
+      nonroot_offline_install: "false"
+      extra_environment_variables: "SCT_AMI_ID_DB_SCYLLA=resolve:ssm:/aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id\nSCT_AMI_DB_SCYLLA_USER=ubuntu"
+
+  - job_name: "/scylla-enterprise/perf-regression/scylla-enterprise-perf-cql-raw-weekly-microbenchmark_arm64-write"
+    backend: "aws"
+    arch: "aarch64"
+    wait: false
+    labels:
+      - "pgo-arm"
+    exclude_versions: []
+    params:
+      region: "us-east-1"
+      unified_package: "{unified_package}"
+      nonroot_offline_install: "false"
+      extra_environment_variables: "SCT_AMI_ID_DB_SCYLLA=resolve:ssm:/aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id\nSCT_AMI_DB_SCYLLA_USER=ubuntu"

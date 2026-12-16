@@ -1,0 +1,31 @@
+# overlay on x86-to-arm-single-dc-50-perc.yaml - only the keys that differ are set,
+# the rest of test_metadata is inherited from the base config on config merge
+test_metadata:
+  description: >-
+    Overlay on x86-to-arm-single-dc-50-perc.yaml that shrinks the dataset to ~10% disk
+    utilization (360M rows of ~1KB at RF=3) and the run to 4 hours, for quick validation
+    of the x86-to-ARM migration procedure. Only the cassandra-stress prepare and
+    continuous workload are resized; the base topology and the scylla-bench
+    pre/post-migration validation datasets are inherited unchanged.
+  test_type: platform-migration
+  tier: ondemand
+  duration_class: short
+  stress_tools:
+    - cassandra-stress
+    - scylla-bench
+  workload: mixed
+  team_ownership: scylladb/testing-infrastructure
+
+test_duration: 240
+
+prepare_write_cmd: [
+  "cassandra-stress write cl=ONE n=180000000 -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode connectionsPerHost=8 cql3 native -rate threads=300 -col 'size=FIXED(1024) n=FIXED(1)' -pop seq=1..180000000",
+  "cassandra-stress write cl=ONE n=180000000 -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode connectionsPerHost=8 cql3 native -rate threads=300 -col 'size=FIXED(1024) n=FIXED(1)' -pop seq=180000001..360000000"
+]
+
+stress_cmd: [
+  "cassandra-stress mixed 'ratio(write=1,read=9)' cl=QUORUM duration=180m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode connectionsPerHost=8 cql3 native -rate threads=50 -col 'size=FIXED(1024) n=FIXED(1)' -pop seq=1..360000000",
+  "cassandra-stress mixed 'ratio(write=1,read=9)' cl=QUORUM duration=180m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode connectionsPerHost=8 cql3 native -rate threads=50 -col 'size=FIXED(1024) n=FIXED(1)' -pop seq=1..360000000"
+]
+
+user_prefix: 'platform-migration-10perc'

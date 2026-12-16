@@ -1,0 +1,44 @@
+# overlay on x86-to-arm-single-dc-50-perc.yaml - only the keys that differ are set,
+# the rest of test_metadata is inherited from the base config on config merge
+test_metadata:
+  description: >-
+    Overlay on x86-to-arm-single-dc-50-perc.yaml that turns the x86-to-ARM migration
+    into a two-DC run: 3 nodes each in eu-west-1 and us-east-1 holding 900M rows of
+    ~1KB at RF=3. Target nodes are added across both DCs simultaneously and source
+    nodes are then decommissioned in parallel across DCs, one per DC at a time, under
+    a LOCAL_QUORUM 9:1 read/write workload driven by rack- and region-aware loaders.
+  test_type: platform-migration
+  tier: ondemand
+  duration_class: medium
+  stress_tools:
+    - cassandra-stress
+    - scylla-bench
+  workload: mixed
+  features:
+    - tablets
+    - multi-dc
+  team_ownership: scylladb/testing-infrastructure
+
+test_duration: 480
+n_db_nodes: [3, 3]
+region_name: 'eu-west-1 us-east-1'
+n_loaders: [1, 1]
+
+prepare_write_cmd: [
+  "cassandra-stress write cl=LOCAL_ONE n=450000000 -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode connectionsPerHost=8 cql3 native -rate threads=300 -col 'size=FIXED(1024) n=FIXED(1)' -pop seq=1..450000000",
+  "cassandra-stress write cl=LOCAL_ONE n=450000000 -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode connectionsPerHost=8 cql3 native -rate threads=300 -col 'size=FIXED(1024) n=FIXED(1)' -pop seq=450000001..900000000"
+]
+
+stress_before_migration: "scylla-bench -workload=sequential -mode=write -replication-factor=3 -partition-count=800 -clustering-row-count=5555 -clustering-row-size=uniform:100..1024 -concurrency=5 -connection-count=5 -consistency-level=local_quorum -rows-per-request=10 -timeout=30s -validate-data"
+
+stress_cmd: [
+  "cassandra-stress mixed 'ratio(write=1,read=9)' cl=LOCAL_QUORUM duration=420m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode connectionsPerHost=8 cql3 native -rate threads=50 -col 'size=FIXED(1024) n=FIXED(1)' -pop seq=1..900000000 -errors retries=50",
+  "cassandra-stress mixed 'ratio(write=1,read=9)' cl=LOCAL_QUORUM duration=420m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode connectionsPerHost=8 cql3 native -rate threads=50 -col 'size=FIXED(1024) n=FIXED(1)' -pop seq=1..900000000 -errors retries=50"
+]
+
+rack_aware_loader: true
+region_aware_loader: true
+
+verify_stress_after_migration: "scylla-bench -workload=sequential -mode=read -replication-factor=3 -partition-count=800 -clustering-row-count=5555 -clustering-row-size=uniform:100..1024 -concurrency=20 -connection-count=20 -consistency-level=local_quorum -rows-per-request=100 -timeout=30s -validate-data"
+
+user_prefix: 'platform-migration-multidc'

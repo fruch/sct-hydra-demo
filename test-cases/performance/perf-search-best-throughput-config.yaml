@@ -1,0 +1,65 @@
+test_metadata:
+  description: >-
+    Search for the best throughput configuration: raises the cassandra-stress thread
+    count step by step on a 3-node cluster and stops when throughput gains fall
+    below 5%, for write, read and mixed workloads. Argus reporting is off.
+  test_type: performance
+  tier: ondemand
+  duration_class: long
+  supported_backends:
+    - aws
+    - gce
+  stress_tools:
+    - cassandra-stress
+  features: []
+  team_ownership: scylladb/testing-infrastructure
+
+test_duration: 3000
+
+stress_cmd_w: "cassandra-stress write no-warmup cl=QUORUM duration=30m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode cql3 native -rate threads=50 -pop seq=1..30000000"
+prepare_write_cmd: "cassandra-stress write no-warmup cl=QUORUM n=30000000 -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode cql3 native -rate threads=100 -pop seq=1..30000000"
+stress_cmd_r: "cassandra-stress read no-warmup cl=QUORUM duration=30m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode cql3 native -rate threads=50 -pop 'dist=gauss(1..30000000,15000000,1500000)' "
+stress_cmd_m: "cassandra-stress mixed no-warmup cl=QUORUM duration=30m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode cql3 native -rate threads=50 -pop 'dist=gauss(1..30000000,15000000,1500000)' "
+
+n_db_nodes: 3
+n_loaders: 2
+
+num_loaders_step: 0
+stress_threads_start_num: 50
+num_threads_step: 25
+stress_step_duration: '15m'
+max_deviation: 5 # 5% relative difference
+n_stress_process: 1
+
+#AWS
+instance_type_db: 'i2.2xlarge'
+instance_type_loader: 'c4.2xlarge'
+instance_type_monitor: 't3.small'
+space_node_threshold: 644245094
+# tests are running on aws. The loader uses the shard-aware driver
+ami_id_loader: 'scylla-qa-loader-ami-v19'
+#--------
+#GCE
+use_preinstalled_scylla: true
+gce_instance_type_db: 'n2-highmem-8'
+gce_root_disk_type_db: 'pd-ssd'
+gce_n_local_ssd_disk_db: 8
+gce_instance_type_loader: 'c3-highcpu-8'
+gce_root_disk_type_loader: 'pd-ssd'
+root_disk_size_loader: 50
+gce_instance_type_monitor: 'n2-highmem-8'
+#------
+user_prefix: 'perf-search'
+
+
+backtrace_decoding: true
+backtrace_stall_decoding: false
+
+use_mgmt: false
+email_recipients: ['scylla-perf-results@scylladb.com']
+argus_email_report_template: email_report_performance.yaml
+
+
+enable_argus: false
+
+adaptive_timeout_store_metrics: false

@@ -1,0 +1,29 @@
+test_duration: 300
+
+# workloads
+stress_cmd_r: cassandra-stress read no-warmup cl=QUORUM n=2010020 -schema 'keyspace=keyspace_entire_test replication(strategy=NetworkTopologyStrategy,replication_factor=3) compression=LZ4Compressor' -mode cql3 native compression=lz4 -rate threads=100 -pop seq=1..2010020 -log interval=5
+stress_cmd_w: cassandra-stress write no-warmup cl=QUORUM n=2010020 -schema 'keyspace=keyspace_entire_test replication(strategy=NetworkTopologyStrategy,replication_factor=3) compression=LZ4Compressor' -mode cql3 native compression=lz4 -rate threads=100 -pop seq=1..2010020 -log interval=5
+
+n_db_nodes: 3
+k8s_n_scylla_pods_per_cluster: 3
+
+n_loaders: 1
+
+use_mgmt: false
+
+user_prefix: 'kubernetes-scylla-upgrade'
+k8s_use_chaos_mesh: false
+
+# Following configurations does not currently work on kubernetes, due to the lack of ssl certificate support.
+# could be enabled after https://github.com/scylladb/scylla-cluster-tests/issues/2744
+#
+#server_encrypt: true
+#authenticator: 'PasswordAuthenticator'
+#authenticator_user: 'cassandra'
+#authenticator_password: 'cassandra'
+
+# those are needed to be give by the job, via environment variable
+# for the base version
+# SCT_SCYLLA_VERSION=3.0 or SCT_SCYLLA_REPO=
+# for the upgrading version you need:
+# SCT_NEW_SCYLLA_REPO=https://s3.amazonaws.com/downloads.scylladb.com/enterprise/rpm/unstable/centos/e438e3e3ce41f6c878b111f5c19bf2b28aa51098-2bdfa9f7ef592edaf15e028faf3b7f695f39ebc1-e616363bdc0e7a0d193a157851d7c15d952a0aad-a6b2b2355c666b1893f702a587287da978aeec22/53/scylla.repo

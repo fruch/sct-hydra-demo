@@ -1,0 +1,45 @@
+test_duration: 5760
+prepare_write_cmd: "cassandra-stress write cl=QUORUM n=100000000 -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3) compaction(strategy=SizeTieredCompactionStrategy)' -mode cql3 native -rate threads=500 -pop seq=1..100000000"
+stress_cmd: ["cassandra-stress mixed cl=QUORUM duration=5760m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3) compaction(strategy=SizeTieredCompactionStrategy)' -mode cql3 native -rate threads=20 -pop seq=1..100000000 -log interval=5",
+             "cassandra-stress counter_write cl=QUORUM duration=5760m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3) compaction(strategy=TimeWindowCompactionStrategy)' -mode cql3 native -rate threads=1 -pop seq=1..1000000",
+             "cassandra-stress user profile=/tmp/cs_mv_profile.yaml ops'(insert=3,read1=1,read2=1,read3=1)' cl=QUORUM duration=5760m -mode cql3 native -rate threads=10",
+             "cassandra-stress write cl=QUORUM duration=5760m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3) compression=LZ4Compressor compaction(strategy=SizeTieredCompactionStrategy)' -mode cql3 native compression=lz4 -rate threads=50 -pop seq=1..100000000 -log interval=5",
+             "cassandra-stress write cl=QUORUM duration=5760m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3) compression=SnappyCompressor compaction(strategy=SizeTieredCompactionStrategy)' -mode cql3 native compression=snappy -rate threads=50 -pop seq=1..100000000 -log interval=5",
+             "cassandra-stress write cl=QUORUM duration=5760m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3) compression=DeflateCompressor compaction(strategy=SizeTieredCompactionStrategy)' -mode cql3 native compression=none -rate threads=50 -pop seq=1..100000000 -log interval=5"]
+stress_read_cmd: ["cassandra-stress read cl=QUORUM duration=5760m -mode cql3 native -rate threads=50 -pop seq=1..100000000 -log interval=5",
+                  "cassandra-stress counter_read cl=QUORUM duration=5760m -mode cql3 native -rate threads=10 -pop seq=1..1000000",
+                  "cassandra-stress read cl=QUORUM duration=5760m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3) compression=LZ4Compressor compaction(strategy=SizeTieredCompactionStrategy)' -mode cql3 native compression=lz4 -rate threads=20 -pop seq=1..100000000 -log interval=5",
+                  "cassandra-stress read cl=QUORUM duration=5760m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3) compression=SnappyCompressor compaction(strategy=SizeTieredCompactionStrategy)' -mode cql3 native compression=snappy -rate threads=20 -pop seq=1..100000000 -log interval=5",
+                  "cassandra-stress read cl=QUORUM duration=5760m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3) compression=DeflateCompressor compaction(strategy=SizeTieredCompactionStrategy)' -mode cql3 native compression=none -rate threads=20 -pop seq=1..100000000 -log interval=5"]
+n_db_nodes: 6
+n_loaders: 3
+nemesis_class_name: 'ChaosMonkey'
+user_prefix: 'longevity-50gb-4d-not-jenkins'
+space_node_threshold: 644245094
+ip_ssh_connections: 'private'
+instance_provision: 'on_demand'
+
+
+user_credentials_path: '~/.ssh/scylla_test_id_ed25519'
+gce_network: 'qa-vpc'
+gce_image_db: 'https://www.googleapis.com/compute/v1/projects/centos-cloud/global/images/family/centos-stream-9'
+gce_datacenter: 'us-east1-b'
+gce_image_username: 'scylla-test'
+gce_instance_type_db: 'n2-highmem-16'
+gce_root_disk_type_db: 'pd-ssd'
+root_disk_size_db: 50
+gce_n_local_ssd_disk_db: 2
+gce_instance_type_loader: 'n2-standard-4'
+gce_root_disk_type_loader: 'pd-standard'
+gce_n_local_ssd_disk_loader: 0
+gce_instance_type_monitor: 'n2-standard-2'
+gce_root_disk_type_monitor: 'pd-standard'
+root_disk_size_monitor: 50
+gce_n_local_ssd_disk_monitor: 0
+
+db_type: scylla
+instance_type_db: 'i4i.4xlarge'
+scylla_version: '5.4.1'
+
+ami_id_loader: 'ami-07bcb57f57a485721'
+ami_id_monitor: 'ami-07bcb57f57a485721'

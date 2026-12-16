@@ -1,0 +1,16 @@
+test_duration: 600
+
+sizing_db:  # no OCI match (DenseIO min 16 vCPUs)
+  vcpu: 8
+  memory: '>=64'
+
+region_name: us-east-1
+n_db_nodes: 3
+n_loaders: 0
+
+client_encrypt: true
+
+mgmt_reuse_backup_snapshot_name: '500gb_1t_ics'
+mgmt_skip_post_restore_stress_read: true
+
+user_prefix: 'manager-restore-out-of-manager'

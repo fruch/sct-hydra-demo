@@ -1,0 +1,12 @@
+test_duration: 600
+n_db_nodes: 40
+cluster_target_size: 60
+add_node_cnt: 10
+
+user_prefix: 'cluster-scale-40-60-test'
+
+# Takes too long on big clusters
+cluster_health_check: false
+use_scylla_doctor_on_failure: false
+
+backtrace_decoding: false

@@ -1,0 +1,35 @@
+test_metadata:
+  description: >-
+    Provisioning smoke test for the Apache Cassandra backend on Docker: starts a single Cassandra
+    container plus a Scylla-image loader (which ships cassandra-stress) and runs a one-minute write.
+    The fastest check that the Cassandra db_type path still provisions; Scylla-only KMS and commit-log
+    checks are disabled.
+  test_type: cassandra
+  tier: ondemand
+  duration_class: short
+  supported_backends:
+    - docker
+  stress_tools:
+    - cassandra-stress
+  workload: write
+  nemesis_labels: []
+  team_ownership: scylladb/testing-infrastructure
+
+test_duration: 5
+n_db_nodes: 1
+n_loaders: 1
+
+db_type: cassandra
+docker_image_cassandra: 'cassandra'
+cassandra_version: '5.0'
+
+# Loaders still use a Scylla image (has cassandra-stress built in)
+scylla_version: '2025.3.0'
+
+user_prefix: 'cassandra-docker-test'
+
+# Cassandra does not use Scylla's KMS encryption-at-rest or CommitLogCheckThread
+enable_kms_key_rotation: false
+run_commit_log_check_thread: false
+
+stress_cmd: ["cassandra-stress write cl=ONE duration=1m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=1)' -mode cql3 native -rate threads=10 -pop seq=1..10000 -log interval=5"]

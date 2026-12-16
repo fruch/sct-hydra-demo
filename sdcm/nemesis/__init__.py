@@ -1,0 +1,3605 @@
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published by
+# the Free Software Foundation; either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+#
+# See LICENSE for more details.
+#
+# Copyright (c) 2016 ScyllaDB
+
+
+"""Module containing logic for running disruptions on a test cluster"""
+
+import contextlib
+import importlib
+import inspect
+import logging
+import os
+import pkgutil
+import random
+import re
+import time
+import traceback
+import json
+import itertools
+from abc import ABC, abstractmethod
+from typing import List, Optional, Callable, Union, Iterable, TYPE_CHECKING
+from functools import partial, cached_property
+from collections import Counter, namedtuple
+from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
+
+from cassandra.query import SimpleStatement
+from invoke import UnexpectedExit
+from argus.common.enums import NemesisStatus
+from sdcm.nemesis.registry import NemesisRegistry
+from sdcm.utils.action_logger import get_action_logger
+
+from sdcm import wait
+from sdcm.cluster import (
+    BaseCluster,
+    BaseNode,
+    BaseScyllaCluster,
+    DB_LOG_PATTERN_RESHARDING_START,
+    DB_LOG_PATTERN_RESHARDING_FINISH,
+    MAX_TIME_WAIT_FOR_NEW_NODE_UP,
+    MAX_TIME_WAIT_FOR_DECOMMISSION,
+    NodeSetupFailed,
+    NodeSetupTimeout,
+    HOUR_IN_SEC,
+    NodeCleanedAfterDecommissionAborted,
+    NodeStayInClusterAfterDecommission,
+)
+from sdcm.cluster_k8s import (
+    KubernetesOps,
+    PodCluster,
+)
+from sdcm.log import SDCMAdapter
+from sdcm.logcollector import save_kallsyms_map
+from sdcm.mgmt.common import TaskStatus, ScyllaManagerError, RepairIncrementalMode
+from sdcm.prometheus import nemesis_metrics_obj
+from sdcm.provision.helpers.certificate import update_certificate, TLSAssets
+from sdcm.remote.libssh2_client.exceptions import UnexpectedExit as Libssh2UnexpectedExit
+from sdcm.sct_events import Severity
+from sdcm.sct_events.database import DatabaseLogEvent
+from sdcm.sct_events.decorators import raise_event_on_failure
+from sdcm.sct_events.filters import DbEventsFilter, EventsSeverityChangerFilter
+from sdcm.sct_events.group_common_events import (
+    ignore_audit_log_timeouts,
+    ignore_no_space_errors,
+    ignore_scrub_invalid_errors,
+    decorate_with_context,
+    ignore_reactor_stall_errors,
+    ignore_disk_quota_exceeded_errors,
+    decorate_with_context_if_issues_open,
+    ignore_ipv6_failure_to_assign,
+    ignore_raft_topology_cmd_failing,
+    suppress_expected_unavailability_errors,
+    ignore_raft_applier_gate_closed_errors,
+    ignore_drop_table_during_repair_errors,
+)
+
+from sdcm.sct_events.loaders import CassandraStressLogEvent
+from sdcm.sct_events.nemesis import DisruptionEvent
+from sdcm.sct_events.system import InfoEvent, TestFrameworkEvent
+from sdcm.utils import cdc
+from sdcm.utils.adaptive_timeouts import adaptive_timeout, Operations
+from sdcm.utils.common import (
+    MAX_NAMES_IN_CMD,
+    reach_enospc_on_node,
+    clean_enospc_on_node,
+    clear_snapshots,
+    parse_nodetool_listsnapshots,
+    update_authenticator,
+)
+from sdcm.utils.parallel_object import ParallelObject, ParallelObjectResult
+from sdcm.utils.features import is_tablets_feature_enabled
+from sdcm.utils.quota import (
+    configure_quota_on_node_for_scylla_user_context,
+    is_quota_enabled_on_node,
+    enable_quota_on_node,
+    write_data_to_reach_end_of_quota,
+)
+from sdcm.utils.compaction_ops import CompactionOps, StartStopCompactionArgs
+from sdcm.utils.context_managers import nodetool_context, DbNodeLogger
+from sdcm.utils.decorators import critical_on_capacity_issues, retrying, latency_calculator_decorator
+from sdcm.utils.decorators import timeout as timeout_decor
+from sdcm.utils.decorators import skip_on_capacity_issues
+from sdcm.utils.docker_utils import ContainerManager
+from sdcm.utils.k8s import (
+    convert_cpu_units_to_k8s_value,
+    convert_cpu_value_from_k8s_to_units,
+    convert_memory_value_from_k8s_to_units,
+)
+from sdcm.utils.k8s.chaos_mesh import (
+    MemoryStressExperiment,
+    IOFaultChaosExperiment,
+    DiskError,
+)
+from sdcm.utils.ldap import SASLAUTHD_AUTHENTICATOR, LdapServerType
+
+
+from sdcm.nemesis.utils import NEMESIS_TARGET_POOLS, DefaultValue, node_operations, unique_disruption_name
+from sdcm.nemesis.utils.common import (
+    destroy_data_and_restart_scylla,
+    nemesis_stress_failure_handler,
+    prepare_test_table,
+)
+from sdcm.nemesis.utils.indexes import (
+    is_cf_a_view,
+)
+from sdcm.nemesis.utils.node_allocator import NemesisNodeAllocator
+from sdcm.nemesis.utils.topology_ops import grow_cluster, shrink_cluster
+from sdcm.utils.node import build_node_api_command
+from sdcm.utils.sstable.load_utils import SstableLoadUtils
+from sdcm.utils.sstable.sstable_utils import SstableUtils
+from sdcm.utils.tablets.common import temporarily_disable_auto_repair, wait_tablets_balanced
+from sdcm.utils.toppartition_util import NewApiTopPartitionCmd, OldApiTopPartitionCmd
+from sdcm.utils.version_utils import MethodVersionNotFound, ComparableScyllaVersion
+from sdcm.utils.raft import Group0MembersNotConsistentWithTokenRingMembersException, TopologyOperations
+from sdcm.utils.raft.common import NodeBootstrapAbortManager, get_topology_coordinator_node
+from sdcm.utils.issues import SkipPerIssues
+from sdcm.wait import wait_for
+from sdcm.exceptions import (
+    KillNemesis,
+    NoFilesFoundToDestroy,
+    NoKeyspaceFound,
+    LogContentNotFound,
+    LdapNotRunning,
+    WatcherCallableException,
+    UnsupportedNemesis,
+    CdcStreamsWasNotUpdated,
+    BootstrapStreamErrorFailure,
+    QuotaConfigurationFailure,
+    WaitForTimeoutError,
+)
+from test_lib.compaction import (
+    CompactionStrategy,
+    get_compaction_strategy,
+    get_compaction_random_additional_params,
+    get_gc_mode,
+    GcMode,
+)
+from sdcm.utils.topology_ops import FailedDecommissionOperationMonitoring
+
+if TYPE_CHECKING:
+    from sdcm.tester import ClusterTester
+
+LOGGER = logging.getLogger(__name__)
+DISRUPT_POOL_PROPERTY_NAME = "target_pool"
+
+__all__ = ["DataValidatorEvent"]
+
+
+def target_data_nodes(func: Callable) -> Callable:
+    setattr(func, DISRUPT_POOL_PROPERTY_NAME, NEMESIS_TARGET_POOLS.data_nodes)
+    return func
+
+
+def target_zero_nodes(func: Callable) -> Callable:
+    setattr(func, DISRUPT_POOL_PROPERTY_NAME, NEMESIS_TARGET_POOLS.zero_nodes)
+    return func
+
+
+def target_all_nodes(func: Callable) -> Callable:
+    setattr(func, DISRUPT_POOL_PROPERTY_NAME, NEMESIS_TARGET_POOLS.all_nodes)
+    return func
+
+
+DISRUPT_DEFAULT_POOL = NEMESIS_TARGET_POOLS.data_nodes
+
+
+class NemesisFlags:
+    # nemesis flags:
+    topology_changes: bool = False  # flag that signal that nemesis is changing cluster topology,
+    # i.e. adding/removing nodes/data centers
+    disruptive: bool = False  # flag that signal that nemesis disrupts node/cluster,
+    # i.e reboot,kill, hardreboot, terminate
+    supports_high_disk_utilization: bool = True  # supported in a 90% disk utilization scenario
+    networking: bool = False  # flag that signal that nemesis interact with nemesis,
+    # i.e switch off/on network interface, network issues
+    kubernetes: bool = False  # flag that signal that nemesis run with k8s cluster
+    xcloud: bool = False  # flag that signal that nemesis can run with xcloud backend (Scylla Cloud)
+    limited: bool = False  # flag that signal that nemesis are belong to limited set of nemesises
+    schema_changes: bool = False
+    config_changes: bool = False
+    free_tier_set: bool = False  # nemesis should be run in FreeTierNemesisSet
+    manager_operation: bool = False  # flag that signals that the nemesis uses scylla manager
+    delete_rows: bool = False  # A flag denotes a nemesis deletes partitions/rows, generating tombstones.
+    zero_node_changes: bool = False
+    sla: bool = False  # flag that signal that nemesis is used for SLA tests
+    enospc: bool = False  # flag that signal that nemesis causes a node to go out of space
+    modify_table: bool = False  # flag that modifies table properties, not columns
+
+
+class NemesisBaseClass(NemesisFlags, ABC):
+    additional_configs: list[str] = None  # Configs required for running nemesis, used in job generation
+    additional_params: dict[str, str] = None  # Parameters required for jenkins pipelines, used in job generation
+
+    def __init__(self, runner: "NemesisRunner"):
+        super().__init__()
+        self.runner: "NemesisRunner" = runner
+
+    def precheck(self, node: BaseNode) -> str | None:
+        """
+        Static feasibility check evaluated ONCE before the nemesis is scheduled.
+
+        Return None  -> nemesis is runnable and kept in the rotation.
+        Return a str -> human-readable skip reason; nemesis is permanently excluded
+                        from the disruption list and will not run during this test.
+
+        Use ONLY for conditions that do not change during the test run:
+          - Test config, backend, or product edition
+            (e.g. cluster.params.get(...), _is_it_on_kubernetes())
+          - Scylla version, feature flags, or cluster-uniform node attributes
+            (e.g. ComparableScyllaVersion checks, is_tablets_feature_enabled(), node.distro)
+
+        No target node is selected yet — use the provided representative live
+        node for any cluster-wide probes.
+
+        Do NOT check dynamic state (data presence, live node counts, whether a
+        specific target node is busy or alone in its rack) — those belong in
+        disrupt().
+        """
+        return None
+
+    @abstractmethod
+    def disrupt(self):
+        """Runs the actual disruption"""
+
+    @classmethod
+    def description(cls) -> str:
+        """Human-readable summary of the disruption, reported to Argus with every run of the nemesis.
+
+        Taken from the nemesis class docstring, with the indentation stripped.
+        """
+        return inspect.cleandoc(cls.__doc__ or "")
+
+
+class NemesisRunner:
+    def __init__(
+        self, tester_obj, termination_event, *args, nemesis_selector: Optional[str] = None, nemesis_seed=None, **kwargs
+    ):
+        # *args -  compatible with CategoricalMonkey
+        self.tester: "ClusterTester" = tester_obj
+        self.nemesis_registry = NemesisRegistry(base_class=NemesisBaseClass, flag_class=NemesisFlags)
+        self.cluster: Union[BaseCluster, BaseScyllaCluster] = tester_obj.db_cluster
+        self.loaders = tester_obj.loaders
+        self.monitoring_set = tester_obj.monitors
+        nemesis_thread_name = f"Nemesis{uuid4().hex[:8]}"
+        self.actions_log = get_action_logger(source=nemesis_thread_name)
+        self.action_log_scope = self.actions_log.action_scope
+        self.target_node: BaseNode = None
+        self.has_steady_run = False
+        self.disruptions_list = []
+        self.termination_event = termination_event
+        self.operation_log = []
+        self.current_disruption = None
+        self.consecutive_skips = {}
+        self.duration_list = []
+        self.error_list = []
+        self.interval = 60 * self.tester.params.get("nemesis_interval")  # convert from min to sec
+        self.start_time = time.time()
+        self.stats = {}
+        self.nemesis_selector = nemesis_selector
+        self.last_nemesis_event = None  # Track last nemesis event for this nemesis instance
+        # NOTE: 'cluster_index' is set in K8S tenant case
+        if hasattr(self.tester, "cluster_index"):
+            tenant_short_name = f"db{self.tester.cluster_index}"
+            self.metrics_srv = nemesis_metrics_obj(metric_name_suffix=tenant_short_name)
+            logger = logging.getLogger(f"{__name__} | {tenant_short_name}")
+        else:
+            self.metrics_srv = nemesis_metrics_obj()
+            logger = logging.getLogger(__name__)
+        self.log = SDCMAdapter(logger, extra={"prefix": str(self)})
+        self.task_used_streaming = None
+        self.filter_seed = self.cluster.params.get("nemesis_filter_seeds")
+        self.nemesis_seed = nemesis_seed or random.randint(0, 1000)
+        self._target_node_pool_type = NEMESIS_TARGET_POOLS.data_nodes
+        self.hdr_tags = []
+
+        if not hasattr(self.tester, "nemesis_allocator"):
+            raise RuntimeError("NemesisNodeAllocator was not initialized on the tester object.")
+        self.node_allocator: NemesisNodeAllocator = self.tester.nemesis_allocator
+
+        self.log.debug("Instantiated %s nemesis with %d seed", self.__class__.__name__, self.nemesis_seed)
+
+    @cached_property
+    def random(self) -> random.Random:
+        if self.nemesis_seed:
+            return random.Random(self.nemesis_seed)
+        return random.Random()
+
+    def update_stats(self, disrupt, status=True, data=None):
+        if not data:
+            data = {}
+        key = {True: "runs", False: "failures"}
+        if disrupt not in self.stats:
+            self.stats[disrupt] = {"runs": [], "failures": [], "cnt": 0}
+        self.stats[disrupt][key[status]].append(data)
+        self.stats[disrupt]["cnt"] += 1
+        self.log.debug("Update nemesis info with: %s", data)
+
+    def publish_event(self, disrupt, status=True, data=None):
+        if not data:
+            data = {}
+        data["node"] = self.target_node
+        severity = Severity.NORMAL if status else Severity.ERROR
+        # get base name without unique suffix
+        disrupt_base_name = self.base_disruption_name if disrupt == self.current_disruption else disrupt
+        DisruptionEvent(nemesis_name=disrupt_base_name, severity=severity, **data).publish()
+
+    def switch_target_node(self, node: BaseNode):
+        self.node_allocator.switch_target_node(
+            old_node=self.target_node, new_node=node, nemesis_name=self.current_disruption
+        )
+        self.target_node = node
+
+    def set_target_node_pool_type(self, pool_type: NEMESIS_TARGET_POOLS = NEMESIS_TARGET_POOLS.data_nodes):
+        """Set pool type to choose nodes for target node"""
+        self._target_node_pool_type = pool_type
+
+    def set_target_node(
+        self,
+        dc_idx: Optional[int] = None,
+        rack: Optional[int] = None,
+        is_seed: Union[bool, DefaultValue, None] = DefaultValue,
+        allow_only_last_node_in_rack: bool = False,
+        current_disruption=None,
+    ):
+        """Set a Scylla node as target node.
+
+        if is_seed is None - it will ignore seed status of the nodes
+        if is_seed is True - it will pick only seed nodes
+        if is_seed is False - it will pick only non-seed nodes
+        if is_seed is DefaultValue - if self.filter_seed is True it act as if is_seed=False,
+          otherwise it will act as if is_seed is None
+        """
+        if self.target_node:
+            self.node_allocator.unset_running_nemesis(self.target_node, self.current_disruption)
+            self.target_node = None
+
+        disruption_name = current_disruption or self.current_disruption
+        self.target_node = self.node_allocator.select_target_node(
+            nemesis_name=disruption_name,
+            pool_type=self._target_node_pool_type,
+            filter_seed=self.filter_seed,
+            is_seed=is_seed,
+            dc_idx=dc_idx,
+            rack=rack,
+            allow_only_last_node_in_rack=allow_only_last_node_in_rack,
+        )
+        self.log.info("%s: target node selected by allocator - %s", disruption_name, self.target_node)
+
+    @raise_event_on_failure
+    def run(self, interval=None, cycles_count: int = -1):
+        if interval:
+            self.interval = interval * 60
+        self.log.info("Interval: %s s", self.interval)
+        excluded = self.precheck_nemesis()
+        if excluded and not self.disruptions_list:
+            reason_list = "; ".join(f"{name}: {reason}" for name, reason in excluded)
+            selector_message = f" Selector: {self.nemesis_selector!r}." if self.nemesis_selector else ""
+            TestFrameworkEvent(
+                source=self.__class__.__name__,
+                severity=Severity.CRITICAL,
+                message=(
+                    f"No runnable nemesis remain after precheck. "
+                    f"All {len(excluded)} selected nemesis were excluded before execution.{selector_message} "
+                    f"Exclusions: {reason_list}"
+                ),
+            ).publish()
+            return
+        try:
+            while not self.termination_event.is_set():
+                if cycles_count == 0:
+                    self.log.info("Defined number of Nemesis cycles completed. Stopping Nemesis thread.")
+                    break
+                cycles_count -= 1
+                cur_interval = self.interval
+                try:
+                    self.call_next_nemesis()
+                except (UnsupportedNemesis, MethodVersionNotFound) as exc:
+                    self.log.warning("Skipping unsupported nemesis: %s", exc)
+                    cur_interval = 0
+                    nemesis_name, count = max(self.consecutive_skips.items(), key=lambda x: x[1], default=(None, 0))
+                    if len(self.disruptions_list) == 1 and count >= 3:
+                        InfoEvent(
+                            message=(
+                                f"Nemesis '{nemesis_name}' has been skipped {count} "
+                                f"times in a row. Stopping nemesis thread. Reason: {exc}"
+                            ),
+                            severity=Severity.CRITICAL,
+                        ).publish()
+                        break
+                finally:
+                    self.termination_event.wait(timeout=cur_interval)
+        except KillNemesis:
+            self.log.debug("Nemesis thread [%s] stopped by KillNemesis", id(self))
+
+    def report(self):
+        if self.duration_list:
+            avg_duration = sum(self.duration_list) / len(self.duration_list)
+        else:
+            avg_duration = 0
+
+        self.log.info("Report")
+        self.log.info("DB Version: %s", getattr(self.cluster.nodes[0], "scylla_version", "n/a"))
+        self.log.info("Interval: %s s", self.interval)
+        self.log.info("Average duration: %s s", avg_duration)
+        self.log.info("Total execution time: %s s", int(time.time() - self.start_time))
+        self.log.info("Times executed: %s", len(self.duration_list))
+        self.log.info("Unexpected errors: %s", len(self.error_list))
+        self.log.info("Operation log:")
+        for operation in self.operation_log:
+            self.log.info(operation)
+
+    def _is_it_on_kubernetes(self) -> bool:
+        return isinstance(getattr(self.tester, "db_cluster", None), PodCluster)
+
+    def __str__(self):
+        try:
+            return str(self.__class__).split("'")[1]
+        except Exception:  # noqa: BLE001
+            return str(self.__class__)
+
+    def _kill_scylla_daemon(self):
+        with EventsSeverityChangerFilter(
+            new_severity=Severity.WARNING,
+            event_class=CassandraStressLogEvent,
+            regex=".*Connection reset by peer.*",
+            extra_time_to_expiration=30,
+        ):
+            self.log.info("Kill all scylla processes in %s", self.target_node)
+            with (
+                DbNodeLogger(self.cluster.nodes, "kill all scylla processes", target_node=self.target_node),
+                self.action_log_scope(f"pkill -9 scylla on {self.target_node.name} node"),
+            ):
+                self.target_node.remoter.sudo("pkill -9 scylla", ignore_status=True)
+
+            # Wait for the process to be down before waiting for service to be restarted
+            self.target_node.wait_db_down(check_interval=2)
+
+            # Let's wait for the target Node to have their services re-started
+            self.log.info("Waiting scylla services to be restarted after we killed them...")
+            self.target_node.wait_db_up(timeout=14400)
+            self.actions_log.info(f"scylla process restarted on {self.target_node.name}")
+            if self.cluster.params.get("use_mgmt") and SkipPerIssues(
+                "scylladb/scylla-manager#2813", params=self.tester.params
+            ):
+                # Workaround for https://github.com/scylladb/scylla-manager/issues/2813
+                # When scylla take too long time to bring api port up
+                #  scylla-manager-agent fails to start and never go up
+                self.target_node.start_service(service_name="scylla-manager-agent", timeout=600, ignore_status=True)
+            self.log.info("Waiting JMX services to be restarted after we killed them...")
+            self.target_node.wait_jmx_up()
+        with self.action_log_scope(f"Wait for schema agreement on {self.target_node.name}"):
+            self.cluster.wait_for_schema_agreement()
+
+    @decorate_with_context(suppress_expected_unavailability_errors)
+    def disrupt_stop_wait_start_scylla_server(self, sleep_time=300):
+        with self.action_log_scope(f"Stop Scylla on {self.target_node.name} node"):
+            self.target_node.stop_scylla_server(verify_up=False, verify_down=True)
+        self.log.info("Sleep for %s seconds", sleep_time)
+        time.sleep(sleep_time)
+        if self._is_it_on_kubernetes():
+            # Kubernetes brings node up automatically, no need to start it up
+            self.target_node.wait_node_fully_start(timeout=sleep_time)
+            return
+        with self.action_log_scope(f"Start Scylla on {self.target_node.name} node"):
+            self.target_node.start_scylla_server(verify_up=True, verify_down=False)
+
+    @decorate_with_context(suppress_expected_unavailability_errors)
+    def disrupt_stop_start_scylla_server(self):
+        with self.action_log_scope(f"Stop Scylla on {self.target_node.name}"):
+            self.target_node.stop_scylla_server(verify_up=False, verify_down=True)
+        with self.action_log_scope(f"Start Scylla on  {self.target_node.name}"):
+            self.target_node.start_scylla_server(verify_up=True, verify_down=False)
+
+    @staticmethod
+    def _handle_start_stop_compaction_results(
+        trigger_and_watcher_futures: dict[str, ParallelObjectResult], allow_trigger_exceptions: bool = True
+    ):
+        """
+        Handle the results from running in parallel a compaction
+        trigger and watcher / stop-compaction functions.
+        """
+        if trigger_and_watcher_futures["trigger"].exc:
+            LOGGER.warning("Trigger function failed with:\n%s", trigger_and_watcher_futures["trigger"].exc)
+
+        if trigger_and_watcher_futures["watcher"].exc:
+            raise WatcherCallableException from trigger_and_watcher_futures["watcher"].exc
+        return trigger_and_watcher_futures
+
+    def _get_random_non_system_ks_cf(self, filter_empty_tables: bool = True) -> tuple[str, str] | None:
+        """
+        Get a random (ks, cf) from the target node.
+        The get_non_system_ks_cf_list returns a list of strings
+        in the format 'keyspace_name.cf_name' so we need to
+        call split() on the output to get keyspace_name and
+        cf_name separately.
+        """
+        if ks_cf_list := self.cluster.get_non_system_ks_cf_list(
+            db_node=self.target_node, filter_empty_tables=filter_empty_tables
+        ):
+            return random.choice(ks_cf_list).split(".")
+        else:
+            return None, None
+
+    def _prepare_start_stop_compaction(self) -> StartStopCompactionArgs:
+        ks, cf = self._get_random_non_system_ks_cf()
+
+        if not ks or not cf:
+            raise UnsupportedNemesis("No non-system keyspaces to run the nemesis with. Skipping.")
+
+        return StartStopCompactionArgs(
+            keyspace=ks,
+            columnfamily=cf,
+            timeout=360,
+            target_node=self.target_node,
+            compaction_ops=CompactionOps(cluster=self.cluster, node=self.target_node),
+        )
+
+    def disrupt_start_stop_major_compaction(self):
+        """
+        Start and stop a major compaction on a non-system columnfamily.
+
+        1. Query the target node for a non-system cf. If no cf is
+        found, skip the nemesis.
+
+        In parallel:
+        2.1 Start a major compaction using a REST API call (via a Remoter
+        curl call on the target node).
+        2.2. Watch for the major compaction to show up in logs.
+        3. Stop the running major compaction by issuing a <nodetool stop
+        COMPACTION> command after the watcher picks up the compaction
+        started.
+
+        The REST API call starting the compaction may not return, since
+        it returns on completing the compaction task (which we attempt
+        to interrupt). We ignore such timeouts and validate only the
+        success of the command in (4).
+        """
+        compaction_args = self._prepare_start_stop_compaction()
+        trigger_func = partial(
+            compaction_args.compaction_ops.trigger_major_compaction,
+            keyspace=compaction_args.keyspace,
+            cf=compaction_args.columnfamily,
+        )
+        watch_func = partial(
+            compaction_args.compaction_ops.stop_on_user_compaction_logged,
+            node=compaction_args.target_node,
+            mark=compaction_args.target_node.mark_log(),
+            watch_for="User initiated compaction started on behalf of",
+            timeout=compaction_args.timeout,
+            stop_func=compaction_args.compaction_ops.stop_major_compaction,
+        )
+        ks_cf = f"{compaction_args.keyspace}.{compaction_args.columnfamily}"
+        with (
+            DbNodeLogger(
+                self.cluster.nodes,
+                "start and stop major compaction",
+                target_node=self.target_node,
+                additional_info=f"on {ks_cf}",
+            ),
+            self.action_log_scope(f"start and stop major compaction on {ks_cf} table on {self.target_node.name} node"),
+        ):
+            results = ParallelObject.run_named_tasks_in_parallel(
+                tasks={"trigger": trigger_func, "watcher": watch_func},
+                timeout=compaction_args.timeout + 5,
+                ignore_exceptions=True,
+            )
+
+        self._handle_start_stop_compaction_results(trigger_and_watcher_futures=results, allow_trigger_exceptions=True)
+
+    def disrupt_start_stop_scrub_compaction(self):
+        """
+        Start and stop a scrub compaction on a non-system columnfamily.
+
+        1. Query the target node for a non-system cf. If no cf is found,
+        skip the nemesis.
+
+        In parallel:
+        2.1 Start a scrub compaction using a REST API call (via a Remoter
+        curl call on the target node).
+        2.2. Watch for the scrub compaction to show up in logs.
+        3. Stop the running scrub compaction by issuing a <nodetool stop
+        SCRUB> command after the watcher picks up the compaction started.
+
+        The REST API call starting the compaction may not return, since it
+        returns on completing the compaction task (which we attempt to
+        interrupt). We ignore such timeouts and validate only the success
+        of the command in (4).
+        """
+        compaction_args = self._prepare_start_stop_compaction()
+        trigger_func = partial(
+            compaction_args.compaction_ops.trigger_scrub_compaction,
+            keyspace=compaction_args.keyspace,
+            cf=compaction_args.columnfamily,
+        )
+        watch_func = partial(
+            compaction_args.compaction_ops.stop_on_user_compaction_logged,
+            node=compaction_args.target_node,
+            mark=compaction_args.target_node.mark_log(),
+            watch_for="Scrubbing",
+            timeout=compaction_args.timeout,
+            stop_func=compaction_args.compaction_ops.stop_scrub_compaction,
+        )
+        ks_cf = f"{compaction_args.keyspace}.{compaction_args.columnfamily}"
+        with (
+            DbNodeLogger(self.cluster.nodes, "start and stop scrub compaction", target_node=self.target_node),
+            self.action_log_scope(f"start and stop scrub compaction on {ks_cf} table on {self.target_node.name} node"),
+        ):
+            results = ParallelObject.run_named_tasks_in_parallel(
+                tasks={"trigger": trigger_func, "watcher": watch_func},
+                timeout=compaction_args.timeout + 5,
+                ignore_exceptions=True,
+            )
+
+        self._handle_start_stop_compaction_results(trigger_and_watcher_futures=results, allow_trigger_exceptions=True)
+
+        with self.action_log_scope(f"Clear {ks_cf} pre-scrub snapshots on {self.target_node.name} node"):
+            clear_snapshots([self.target_node], "pre-scrub-", compaction_args.keyspace, compaction_args.columnfamily)
+
+    def disrupt_start_stop_cleanup_compaction(self):
+        """
+        Start and stop a cleanup compaction on a non-system columnfamily.
+
+        1. Query the target node for a non-system cf. If no cf is found,
+        skip the nemesis.
+
+        In parallel:
+        2.1 Start a cleanup compaction using a REST API call (via a Remoter
+        curl call on the target node).
+        2.2. Watch for the cleanup compaction to show up in logs.
+        3. Stop the running cleanup compaction by issuing a <nodetool stop
+        CLEANUP> command after the watcher picks up the compaction started.
+
+        The REST API call starting the compaction may not return, since it
+        returns on  completing the compaction task (which we attempt to
+        interrupt). We ignore such timeouts and validate only the success
+        of the command in (4).
+        """
+        compaction_args = self._prepare_start_stop_compaction()
+        trigger_func = partial(compaction_args.compaction_ops.trigger_cleanup_compaction, timeout=600)
+        watch_func = partial(
+            compaction_args.compaction_ops.stop_on_user_compaction_logged,
+            node=compaction_args.target_node,
+            mark=compaction_args.target_node.mark_log(),
+            timeout=compaction_args.timeout,
+            watch_for="Cleaning",
+            stop_func=compaction_args.compaction_ops.stop_cleanup_compaction,
+        )
+
+        ks_cf = f"{compaction_args.keyspace}.{compaction_args.columnfamily}"
+        with (
+            DbNodeLogger(self.cluster.nodes, "start and stop cleanup compaction", target_node=self.target_node),
+            self.action_log_scope(
+                f"start and stop cleanup compaction on {ks_cf} table on {self.target_node.name} node"
+            ),
+        ):
+            results = ParallelObject.run_named_tasks_in_parallel(
+                tasks={"trigger": trigger_func, "watcher": watch_func},
+                timeout=compaction_args.timeout + 5,
+                ignore_exceptions=True,
+            )
+
+        self._handle_start_stop_compaction_results(trigger_and_watcher_futures=results, allow_trigger_exceptions=True)
+
+    def disrupt_start_stop_validation_compaction(self):
+        """
+        Start and stop a validation compaction on a non-system columnfamily.
+
+        1. Query the target node for a non-system cf. If no cf is found,
+        skip the nemesis.
+
+        In parallel:
+        2.1 Start a validation compaction using a REST API call (via a
+        Remoter curl call on the target node).
+        2.2. Watch for the validation compaction to show up in logs.
+        3. Stop the running validation compaction by issuing a <nodetool
+        stop SCRUB> command after the watcher picks up the compaction
+        started.
+
+        The REST API call starting the compaction may not return, since
+        it returns on completing the compaction task (which we attempt
+        to interrupt). We ignore such timeouts and validate only the
+        success of the command in (4).
+        """
+        compaction_args = self._prepare_start_stop_compaction()
+        trigger_func = partial(
+            compaction_args.compaction_ops.trigger_validation_compaction,
+            keyspace=compaction_args.keyspace,
+            cf=compaction_args.columnfamily,
+        )
+        watch_func = partial(
+            compaction_args.compaction_ops.stop_on_user_compaction_logged,
+            node=compaction_args.target_node,
+            mark=compaction_args.target_node.mark_log(),
+            watch_for="Scrubbing ",
+            timeout=compaction_args.timeout,
+            stop_func=compaction_args.compaction_ops.stop_validation_compaction,
+        )
+
+        ks_cf = f"{compaction_args.keyspace}.{compaction_args.columnfamily}"
+        with (
+            DbNodeLogger(self.cluster.nodes, "start and stop validation compaction", target_node=self.target_node),
+            self.action_log_scope(f"start and stop validation compaction on {ks_cf} on {self.target_node.name} node"),
+        ):
+            results = ParallelObject.run_named_tasks_in_parallel(
+                tasks={"trigger": trigger_func, "watcher": watch_func},
+                timeout=compaction_args.timeout + 5,
+                ignore_exceptions=True,
+            )
+
+        self._handle_start_stop_compaction_results(trigger_and_watcher_futures=results, allow_trigger_exceptions=True)
+
+        with self.action_log_scope(f"Clear {ks_cf} pre-scrub snapshots on {self.target_node.name} node"):
+            clear_snapshots([self.target_node], "pre-scrub-", compaction_args.keyspace, compaction_args.columnfamily)
+
+    # This nemesis should be run with "private" ip_ssh_connections till the issue #665 is not fixed
+
+    def disrupt_restart_then_repair_node(self):
+        with (
+            DbEventsFilter(
+                db_event=DatabaseLogEvent.DATABASE_ERROR,
+                line="Can't find a column family with UUID",
+                node=self.target_node,
+            ),
+            DbEventsFilter(
+                db_event=DatabaseLogEvent.BACKTRACE, line="Can't find a column family with UUID", node=self.target_node
+            ),
+        ):
+            with (
+                DbNodeLogger(self.cluster.nodes, "restart node", target_node=self.target_node),
+                self.action_log_scope(f"Restart {self.target_node.name} node"),
+                suppress_expected_unavailability_errors(),
+            ):
+                self.target_node.restart()
+
+        self.target_node.wait_node_fully_start(timeout=28800)  # 8 hours
+        self.run_repair()
+
+    def disrupt_hard_reboot_node(self):
+        with suppress_expected_unavailability_errors():
+            self.reboot_node(target_node=self.target_node, hard=True)
+        with self.action_log_scope(f"Wait for {self.target_node.name} node to be fully started"):
+            self.target_node.wait_node_fully_start()
+
+    def disrupt_multiple_hard_reboot_node(self) -> None:
+        cdc_expected_error_patterns = [
+            "cdc - Could not update CDC description table with generation",
+        ]
+
+        # If this messages appeared, CDC successfully updated generation.
+        cdc_success_msg_patterns = [
+            "streams description table already updated",
+            "CDC description table successfully updated with generation",
+        ]
+
+        num_of_reboots = random.randint(2, 10)
+        InfoEvent(message=f"MultipleHardRebootNode {self.target_node}").publish()
+        self.actions_log.info(f"Rebooting node {self.target_node.name} {num_of_reboots} times")
+        for i in range(num_of_reboots):
+            self.log.debug("Rebooting %s out of %s times", i + 1, num_of_reboots)
+            cdc_expected_error = self.target_node.follow_system_log(patterns=cdc_expected_error_patterns)
+            cdc_success_msg = self.target_node.follow_system_log(patterns=cdc_success_msg_patterns)
+            with suppress_expected_unavailability_errors():
+                self.reboot_node(target_node=self.target_node, hard=True)
+            if random.choice([True, False]):
+                self.log.info("Waiting scylla services to start after node reboot")
+                self.target_node.wait_db_up()
+            else:
+                self.log.info("Waiting JMX services to start after node reboot")
+                self.target_node.wait_jmx_up()
+            self.cluster.wait_for_nodes_up_and_normal(nodes=[self.target_node])
+            found_cdc_error = list(cdc_expected_error)
+            if found_cdc_error:
+                # if cdc error message "cdc - Could not update CDC description..."
+                # was found in log during reboot, but after that success messages:
+                # "streams description updated" or "CDC desc table updated" were not
+                # found in logs, raise the exception to fail the nemesis.
+                self._check_for_cdc_success_messages(found_cdc_error, cdc_success_msg)
+
+            sleep_time = random.randint(0, 100)
+            self.log.info("Sleep %s seconds after hard reboot and service-up for node %s", sleep_time, self.target_node)
+            time.sleep(sleep_time)
+
+    @staticmethod
+    @retrying(n=5, sleep_time=25, allowed_exceptions=(CdcStreamsWasNotUpdated,))
+    def _check_for_cdc_success_messages(found_cdc_error, cdc_success_msg):
+        found_success_info = list(cdc_success_msg)
+        if not found_success_info:
+            raise CdcStreamsWasNotUpdated(
+                f"After '{found_cdc_error[0]}', messages '{' or '.join(cdc_success_msg)}' were not found"
+            )
+
+    def disrupt_soft_reboot_node(self):
+        with suppress_expected_unavailability_errors():
+            self.reboot_node(target_node=self.target_node, hard=False)
+        with self.action_log_scope(f"Wait for {self.target_node.name} node to be fully started"):
+            self.target_node.wait_node_fully_start()
+
+    @decorate_with_context(suppress_expected_unavailability_errors)
+    def disrupt_rolling_restart_cluster(self, random_order=False):
+        with self.action_log_scope(f"Rolling restart cluster. random order: {random_order}"):
+            self.cluster.restart_scylla(random_order=random_order)
+
+    def disrupt_switch_between_password_authenticator_and_saslauthd_authenticator_and_back(self):
+        """
+        If prepare_saslauthd is enabled, saslauthd and ldap environment will be prepared for
+        using SaslauthdAuthenticator. We have same account (cassandra) for SaslauthdAuthenticator
+        and PasswordAuthenticator, so it can be toggled smoothly without effect to c-s workloads.
+
+        It's only support to switch between PasswordAuthenticator and SaslauthdAuthenticator,
+        the authenticator will be reset back in the end of nemesis.
+        """
+        if not self.cluster.params.get("prepare_saslauthd"):
+            raise UnsupportedNemesis("SaslauthdAuthenticator can't work without saslauthd environment")
+
+        with self.target_node.remote_scylla_yaml() as scylla_yml:
+            orig_auth = scylla_yml.authenticator
+            if orig_auth == SASLAUTHD_AUTHENTICATOR:
+                opposite_auth = "PasswordAuthenticator"
+            elif orig_auth == "PasswordAuthenticator":
+                opposite_auth = SASLAUTHD_AUTHENTICATOR
+            else:
+                raise UnsupportedNemesis(
+                    "This nemesis only supports to switch between SaslauthdAuthenticator and PasswordAuthenticator"
+                )
+        with self.action_log_scope(f"Switch Authenticator from {orig_auth} to {opposite_auth}"):
+            update_authenticator(self.cluster.nodes, opposite_auth)
+        try:
+            # Run connect a new session after authenticator switch, and run a short workload
+            self.actions_log.info("Run a short workload after Authenticator switch")
+            self._prepare_test_table(ks="keyspace_for_authenticator_switch")
+        finally:
+            # Wait 2 mins to let the workloads run with new Authenticator,
+            # then switch Authenticator back to original
+            time.sleep(120)
+            with self.action_log_scope(f"Switch Authenticator back from {opposite_auth} to {orig_auth}"):
+                update_authenticator(self.cluster.nodes, orig_auth)
+            # Run connect a new session after authenticator switch, drop the test keyspace
+            with self.cluster.cql_connection_patient(self.target_node) as session:
+                session.execute("DROP KEYSPACE keyspace_for_authenticator_switch")
+
+    @decorate_with_context(suppress_expected_unavailability_errors)
+    def disrupt_rolling_config_change_internode_compression(self):
+        def get_internode_compression_new_value_randomly(current_compression):
+            self.log.debug(f"Current compression is {current_compression}")
+            values = ["dc", "all", "rack", None]
+            values_to_toggle = list(filter(lambda value: value != current_compression, values))
+            return random.choice(values_to_toggle)
+
+        with self.target_node.remote_scylla_yaml() as scylla_yaml:
+            current = scylla_yaml.internode_compression
+        new_value = get_internode_compression_new_value_randomly(current)
+        self.actions_log.info(f"Changing inter node compression from {current} to {new_value}")
+        for node in self.cluster.nodes:
+            self.log.debug(f"Changing {node} inter node compression to {new_value}")
+            with node.remote_scylla_yaml() as scylla_yaml:
+                scylla_yaml.internode_compression = new_value
+            self.log.info(f"Restarting node {node}")
+            node.restart_scylla_server()
+        self.actions_log.info("changed inter node compression")
+
+    @decorate_with_context(suppress_expected_unavailability_errors)
+    def disrupt_restart_with_resharding(self):
+        # If tablets in use, skipping resharding since it is not supported.
+        if is_tablets_feature_enabled(self.target_node):
+            if SkipPerIssues("https://github.com/scylladb/scylladb/issues/16739", params=self.tester.params):
+                raise UnsupportedNemesis("https://github.com/scylladb/scylladb/issues/16739")
+
+        murmur3_partitioner_ignore_msb_bits = 15
+        self.log.info(
+            f"Restart node with resharding. New murmur3_partitioner_ignore_msb_bits value: "
+            f"{murmur3_partitioner_ignore_msb_bits}"
+        )
+        with self.action_log_scope(f"Restart with resharding on {self.target_node.name}"):
+            self.target_node.restart_node_with_resharding(
+                murmur3_partitioner_ignore_msb_bits=murmur3_partitioner_ignore_msb_bits
+            )
+        with self.action_log_scope(f"Wait {self.target_node.name} node fully start"):
+            self.target_node.wait_node_fully_start()
+
+        # Wait 5 minutes our before return back the default value
+        self.log.debug(
+            "Wait 5 minutes our before return murmur3_partitioner_ignore_msb_bits back the default value (12)"
+        )
+        time.sleep(360)
+        self.log.info("Set back murmur3_partitioner_ignore_msb_bits value to 12")
+        with self.action_log_scope(f"Restart with resharding to original state on {self.target_node.name} node"):
+            self.target_node.restart_node_with_resharding()
+
+    def replace_full_file_name_to_prefix(self, one_file, ks_cf_for_destroy):
+        # The file name like: /var/lib/scylla/data/scylla_bench/test-f60e4f30c98f11e98d46000000000002/mc-220-big-Data.db
+        # or /var/lib/scylla/data/scylla_bench/test-f60e4f30c98f11e98d46000000000002/mc-3g6x_0sic_4r1eo23d0mkrb3fs2l-big-Data.db
+        # For corruption we need to remove all files that their names are started from "mc-220-" or "mc-3g6x_0sic_4r1eo23d0mkrb3fs2l-"
+        # (MC format)
+        # Old format: "system-truncated-ka-" (system-truncated-ka-7-Data.db)
+        # Search for these prefixes
+        file_name = os.path.basename(one_file)
+
+        try:
+            file_name_template = re.search(r"([^-]+-[^-]+)-", file_name).group(1)
+        except Exception as error:  # noqa: BLE001
+            self.log.debug(
+                f'File name "{file_name}" is not as expected for Scylla data files. '
+                f'Search files for "{ks_cf_for_destroy}" table'
+            )
+            self.log.debug(f"Error: {error}")
+            return ""
+
+        file_for_destroy = one_file.replace(file_name, file_name_template + "-*")
+        self.log.debug(f"Selected files for destroy: {file_for_destroy}")
+        return file_for_destroy
+
+    @retrying(n=10, allowed_exceptions=(NoKeyspaceFound, NoFilesFoundToDestroy))
+    def _choose_file_for_destroy(self, ks_cfs, return_one_file=True):
+        file_for_destroy = ""
+        all_files = []
+
+        ks_cf_for_destroy = random.choice(ks_cfs)  # expected value as: 'keyspace1.standard1'
+
+        ks_cf_for_destroy = ks_cf_for_destroy.replace(".", "/")
+        files = self.target_node.remoter.sudo(
+            "find /var/lib/scylla/data/%s-* -maxdepth 1 -type f" % ks_cf_for_destroy, verbose=False
+        )
+        if files.stderr:
+            raise NoFilesFoundToDestroy(
+                f"Failed to get data files for destroy in {ks_cf_for_destroy}. Error: {files.stderr}"
+            )
+
+        for one_file in files.stdout.split():
+            if not one_file or "/" not in one_file:
+                continue
+
+            if not (file_for_destroy := self.replace_full_file_name_to_prefix(one_file, ks_cf_for_destroy)):
+                continue
+
+            self.log.debug(f"Selected files for destroy: {file_for_destroy}")
+            if file_for_destroy:
+                if return_one_file:
+                    break
+                all_files.append(file_for_destroy)
+
+        if not file_for_destroy:
+            raise NoFilesFoundToDestroy(f"Data file for destroy is not found in {ks_cf_for_destroy}")
+
+        return file_for_destroy if return_one_file else all_files
+
+    def get_all_sstables(self, tables: list[str], node: BaseNode = None, skip_sstables_with_tombstones: bool = False):
+        """
+        :param tables: list of tables. Format of name: <keyspace_name.table_name>
+        :param node: get SStables from the node
+        :param skip_sstables_with_tombstones: when True, exclude sstables that contain tombstones.
+            Required for destroy/corruption flows that are followed by a repair. The filtering is an
+            offline check - the caller must make sure the sstable set cannot change while it runs.
+            See `SstableUtils.filter_out_sstables_with_tombstones`.
+        """
+        node = node or self.target_node
+
+        sstables = []
+        for ks_cf in tables:
+            sstable_util = SstableUtils(db_node=node, ks_cf=ks_cf)
+            ks_cf_sstables = sstable_util.get_sstables()
+            if skip_sstables_with_tombstones:
+                ks_cf_sstables = sstable_util.filter_out_sstables_with_tombstones(ks_cf_sstables)
+            sstables.extend(ks_cf_sstables)
+
+        self.log.debug("All Sstables are: %s", sstables)
+
+        return sstables
+
+    def disrupt(self):
+        raise NotImplementedError("Derived classes must implement disrupt()")
+
+    @property
+    def base_disruption_name(self) -> str:
+        return self.current_disruption.rsplit("-", 1)[0]
+
+    def get_class_name(self):
+        return self.__class__.__name__.replace("Monkey", "")
+
+    def disrupt_destroy_data_then_repair(self):
+        """Repair at the beginning added to avoid c-s failure 'data wasn't validated'"""
+        self.run_repair()
+        # Skip sstables with tombstones: deleting them could resurrect shadowed data, and the
+        # following repair would then propagate the resurrected data to the other replicas.
+        destroy_data_and_restart_scylla(self, skip_sstables_with_tombstones=True)
+        # try to save the node; full mode, since incremental repair skips the destroyed repaired sstables
+        self.run_repair(incremental_mode=RepairIncrementalMode.FULL)
+
+    def disrupt_destroy_data_then_rebuild(self):
+        if is_tablets_feature_enabled(self.target_node):
+            raise UnsupportedNemesis(
+                "Rebuild is not supported with tablets. Skipping nemesis (scylladb/scylladb#17575)"
+            )
+
+        destroy_data_and_restart_scylla(self)
+        # try to save the node
+        with self.action_log_scope(f"Rebuild after destroy data on {self.target_node.name} node"):
+            self.repair_nodetool_rebuild()
+
+    @decorate_with_context(suppress_expected_unavailability_errors)
+    def disrupt_nodetool_drain(self):
+        with self.action_log_scope(f"Draining Scylla on {self.target_node.name} node"):
+            result = self.target_node.run_nodetool("drain", timeout=15 * 60, coredump_on_timeout=True)
+        self.target_node.run_nodetool(
+            "status", ignore_status=True, verbose=True, warning_event_on_exception=(Exception,)
+        )
+
+        if result is not None:
+            # workaround for issue #7332: don't interrupt test and don't raise exception
+            # for UnexpectedExit, Failure and CommandTimedOut if "scylla-server stop" failed
+            # or scylla-server was stopped gracefully.
+            with self.action_log_scope(f"Restart Scylla on {self.target_node.name} node"):
+                self.target_node.stop_scylla_server(verify_up=False, verify_down=True, ignore_status=True)
+                self.target_node.start_scylla_server(verify_up=True, verify_down=False)
+
+    def disrupt_ldap_connection_toggle(self):
+        if not self.cluster.params.get("use_ldap_authorization"):
+            raise UnsupportedNemesis("Cluster is not configured to run with LDAP authorization, hence skipping")
+        if not self.cluster.params.get("ldap_server_type") == LdapServerType.OPENLDAP:
+            raise UnsupportedNemesis("This nemesis is supported only for open-Ldap. Skipping")
+
+        self.actions_log.info("Pausing the LDAP container")
+        ContainerManager.pause_container(self.tester.localhost, "ldap")
+        self.actions_log.info("Sleeping 180 seconds")
+        time.sleep(180)
+        self.actions_log.info("Resuming the LDAP container")
+        ContainerManager.unpause_container(self.tester.localhost, "ldap")
+
+    def disrupt_disable_enable_ldap_authorization(self):
+        if not self.cluster.params.get("use_ldap_authorization"):
+            raise UnsupportedNemesis("Cluster is not configured to run with LDAP authorization, hence skipping")
+
+        ldap_config = {
+            "role_manager": "",
+            "ldap_url_template": "",
+            "ldap_attr_role": "",
+            "ldap_bind_dn": "",
+            "ldap_bind_passwd": "",
+        }
+
+        def remove_ldap_configuration_from_node(node):
+            with node.remote_scylla_yaml() as scylla_yaml:
+                for key in ldap_config:
+                    ldap_config[key] = getattr(scylla_yaml, key)
+                    setattr(scylla_yaml, key, None)
+            node.restart_scylla_server()
+
+        if not ContainerManager.is_running(self.tester.localhost, "ldap"):
+            raise LdapNotRunning("LDAP server was supposed to be running, but it is not")
+
+        InfoEvent(message="Disable LDAP Authorization Configuration").publish()
+        self.actions_log.info("Disabling LDAP authorization configuration")
+        for node in self.cluster.nodes:
+            remove_ldap_configuration_from_node(node)
+        self.actions_log.info("Pausing the LDAP container")
+        ContainerManager.pause_container(self.tester.localhost, "ldap")
+
+        self.actions_log.info("Sleep 10 minutes with LDAP disabled")
+        time.sleep(600)
+
+        def add_ldap_configuration_to_node(node):
+            node.refresh_ip_address()
+            with node.remote_scylla_yaml() as scylla_yaml:
+                scylla_yaml.update(ldap_config)
+            node.restart_scylla_server()
+
+        self.actions_log.info("Resuming the LDAP container")
+        ContainerManager.unpause_container(self.tester.localhost, "ldap")
+        self.actions_log.info("Enabling back the LDAP authorization configuration")
+        for node in self.cluster.nodes:
+            add_ldap_configuration_to_node(node)
+
+        if not ContainerManager.is_running(self.tester.localhost, "ldap"):
+            raise LdapNotRunning("LDAP server was supposed to be running, but it is not")
+
+    def _replace_cluster_node(
+        self,
+        host_id: str | None = None,
+        timeout: int | float = MAX_TIME_WAIT_FOR_NEW_NODE_UP,
+        rack=0,
+        is_zero_node: bool = False,
+    ) -> BaseNode:
+        """When host_id is not None then replacement node procedure is initiated"""
+        # TODO: make it work on K8S when we have decommissioned (by nodetool) nodes.
+        #       Now it will fail because pod which hosts decommissioned Scylla member is reported
+        #       as 'NotReady' and will fail the pod waiter function.
+        self.log.info("Adding new node to cluster...")
+        InfoEvent(message="StartEvent - Adding new node to cluster").publish()
+        add_node_func_args = {
+            "count": 1,
+            "dc_idx": self.target_node.dc_idx,
+            "enable_auto_bootstrap": True,
+            "rack": rack,
+            "disruption_name": self.current_disruption,
+            **({"is_zero_node": is_zero_node} if is_zero_node else {}),
+        }
+        with self.action_log_scope("Add a new node"):
+            new_node = critical_on_capacity_issues(self.cluster.add_nodes)(**add_node_func_args)[0]
+        self.monitoring_set.reconfigure_scylla_monitoring()
+
+        # the new node isn't started yet and the target node may be terminated, so read the RBNO setting
+        # from an alive node without nemesis
+        verification_node = random.choice(
+            [
+                node
+                for node in self.cluster.nodes
+                if node not in (new_node, self.target_node) and not node.running_nemesis
+            ]
+        )
+
+        new_node.replacement_host_id = host_id
+        # With RBNO, the new node will also stream data during init
+        if verification_node.get_scylla_config_param("enable_repair_based_node_ops") == "false":
+            operation = Operations.NEW_NODE
+        else:
+            operation = Operations.TABLET_MIGRATION
+        try:
+            with adaptive_timeout(operation, node=self.cluster.data_nodes[0], timeout=timeout):
+                self.cluster.wait_for_init(node_list=[new_node], timeout=timeout, check_node_health=False)
+            self.actions_log.info(f"New node initialized: {new_node.name}")
+            self.cluster.clean_replacement_node_options(new_node)
+            self.cluster.set_seeds()
+            self.cluster.update_seed_provider()
+        except NodeSetupFailed, NodeSetupTimeout:
+            self.log.warning("TestConfig of the '%s' failed, collecting logs and terminating node" % new_node)
+            self.cluster.terminate_node(new_node)
+            raise
+        self.cluster.wait_for_nodes_up_and_normal(nodes=[new_node])
+        new_node.wait_node_fully_start()
+        InfoEvent(message="FinishEvent - New Node is up and normal").publish()
+        self.actions_log.info(f"New node is up and normal: {new_node.name}")
+        return new_node
+
+    def _add_and_init_new_cluster_nodes(
+        self,
+        count,
+        timeout=MAX_TIME_WAIT_FOR_NEW_NODE_UP,
+        rack=None,
+        instance_type: str = None,
+        is_zero_node: bool = False,
+    ) -> list[BaseNode]:
+        if rack is None and self._is_it_on_kubernetes():
+            rack = 0
+        self.log.info("Adding %s new nodes to cluster...", count)
+        InfoEvent(message=f"StartEvent - Adding {count} new nodes to cluster").publish()
+        add_node_func_args = {
+            "count": count,
+            "dc_idx": self.target_node.dc_idx,
+            "enable_auto_bootstrap": True,
+            "rack": rack,
+            "instance_type": instance_type,
+            "disruption_name": self.current_disruption,
+        }
+        if is_zero_node:
+            instance_type = self.cluster.params.get("zero_token_instance_type_db") or instance_type
+            add_node_func_args.update({"is_zero_node": is_zero_node, "instance_type": instance_type})
+
+        with self.action_log_scope(f"Add {count} new nodes on {rack} rack, {instance_type} type"):
+            new_nodes = skip_on_capacity_issues(db_cluster=self.tester.db_cluster)(self.cluster.add_nodes)(
+                **add_node_func_args
+            )
+        if not new_nodes:
+            raise NodeSetupFailed(
+                node=self.target_node,
+                error_msg=f"Failed to add {count} new node(s): add_nodes returned {new_nodes!r}",
+            )
+        self.monitoring_set.reconfigure_scylla_monitoring()
+        nodes_names = ",".join([new_node.name for new_node in new_nodes])
+        try:
+            with adaptive_timeout(Operations.NEW_NODE, node=self.cluster.data_nodes[0], timeout=timeout):
+                self.cluster.wait_for_init(node_list=new_nodes, timeout=timeout, check_node_health=False)
+            self.actions_log.info(f"New nodes initialized: {nodes_names}")
+            self.cluster.set_seeds()
+            self.cluster.update_seed_provider()
+        except NodeSetupFailed, NodeSetupTimeout:
+            self.log.warning("TestConfig of the '%s' failed, collecting logs and terminating nodes" % new_nodes)
+            for node in new_nodes:
+                self.cluster.terminate_node(node)
+            raise
+        for new_node in new_nodes:
+            new_node.wait_native_transport()
+        self.cluster.wait_for_nodes_up_and_normal(nodes=new_nodes)
+        InfoEvent(message="FinishEvent - New Nodes are up and normal").publish()
+        self.actions_log.info(f"New nodes are up and normal: {nodes_names}")
+        return new_nodes
+
+    @decorate_with_context(suppress_expected_unavailability_errors)
+    def _terminate_cluster_node(self, node):
+        with self.action_log_scope(f"Terminate {node.name} node"):
+            self.cluster.terminate_node(node)
+        self.monitoring_set.reconfigure_scylla_monitoring()
+
+    def _nodetool_decommission(self, add_node=True):
+        if self._is_it_on_kubernetes():
+            self.node_allocator.unset_running_nemesis(self.target_node, self.current_disruption)
+            self.set_target_node(allow_only_last_node_in_rack=True)
+
+        target_is_seed = self.target_node.is_seed
+        with (
+            suppress_expected_unavailability_errors(),
+            self.action_log_scope(
+                f"Decommission {self.target_node.name} node. is_zero_token_node: {self.target_node._is_zero_token_node}"
+            ),
+        ):
+            dc_topology_rf_change = self.cluster.decommission(self.target_node)
+        new_node = None
+        if add_node:
+            add_node_kwargs = {"count": 1, "rack": self.target_node.rack}
+            if self.target_node._is_zero_token_node:
+                add_node_kwargs.update({"is_zero_node": True})
+            # When adding node after decommission the node is declared as up only after it completed bootstrapping,
+            # increasing the timeout for now
+            with self.action_log_scope("Add a new node"):
+                new_node = self._add_and_init_new_cluster_nodes(**add_node_kwargs)[0]
+            # after decomission and add_node, the left nodes have data that isn't part of their tokens anymore.
+            # In order to eliminate cases that we miss a "data loss" bug because of it, we cleanup this data.
+            # This fix important when just user profile is run in the test and "keyspace1" doesn't exist.
+            if new_node.is_seed != target_is_seed:
+                new_node.set_seed_flag(target_is_seed)
+                self.cluster.update_seed_provider()
+            self.actions_log.info(f"new node added: {new_node.name}")
+            if dc_topology_rf_change:
+                dc_topology_rf_change.revert_to_original_keyspaces_rf(node_to_wait_for_balance=new_node)
+            self.nodetool_cleanup_on_all_nodes_parallel()
+        return new_node
+
+    def disrupt_nodetool_decommission(self, add_node=True):
+        return self._nodetool_decommission(add_node=add_node)
+
+    def disrupt_nodetool_seed_decommission(self, add_node=True):
+        if len(self.cluster.seed_nodes) < 2:
+            raise UnsupportedNemesis("To running seed decommission the cluster must contains at least 2 seed nodes")
+
+        if not self.target_node.is_seed:
+            self.target_node = self.node_allocator.select_target_node(
+                nemesis_name=self.current_disruption,
+                pool_type=self._target_node_pool_type,
+                filter_seed=self.filter_seed,
+                is_seed=True,
+            )
+        self.target_node.set_seed_flag(False)
+        self.cluster.update_seed_provider()
+
+        new_seed_node = self._nodetool_decommission(add_node=add_node)
+        if new_seed_node and not new_seed_node.is_seed:
+            new_seed_node.set_seed_flag(True)
+            self.cluster.update_seed_provider()
+
+    @latency_calculator_decorator(legend="Terminate node before adding new node")
+    def terminate_node(self, target_node):
+        self._terminate_cluster_node(target_node)
+
+    @latency_calculator_decorator(legend="Replace a node in cluster with new one")
+    def replace_node(self, host_id: str, rack: int = 0, is_zero_node: bool = False) -> BaseNode:
+        return self._replace_cluster_node(host_id, rack=rack, is_zero_node=is_zero_node)
+
+    def _verify_resharding_on_k8s(self, cpus, dc_idx):
+        nodes_data = []
+        for node in (n for n in self.cluster.nodes[::-1] if n.dc_idx == dc_idx):
+            liveness_probe_failures = node.follow_system_log(patterns=["healthz probe: can't connect to JMX"])
+            resharding_start = node.follow_system_log(patterns=[DB_LOG_PATTERN_RESHARDING_START])
+            resharding_finish = node.follow_system_log(patterns=[DB_LOG_PATTERN_RESHARDING_FINISH])
+            nodes_data.append((node, liveness_probe_failures, resharding_start, resharding_finish))
+
+        self.log.info(
+            "Update the cpu count to '%s' CPUs to make Scylla start the resharding process on all the nodes 1 by 1",
+            cpus,
+        )
+        # TODO: properly pick up the rack. For now it assumes we have only one.
+        self.tester.db_cluster.replace_scylla_cluster_value(
+            "/spec/datacenter/racks/0/resources",
+            {
+                "limits": {"cpu": cpus, "memory": self.cluster.k8s_clusters[dc_idx].scylla_memory_limit},
+                "requests": {"cpu": cpus, "memory": self.cluster.k8s_clusters[dc_idx].scylla_memory_limit},
+            },
+            dc_idx=dc_idx,
+        )
+
+        # Wait for the start of the resharding.
+        # In K8S it starts from the last node of a rack and then goes to previous ones.
+        # One resharding with 100Gb+ may take about 3-4 minutes. So, set 5 minutes timeout per node.
+        for node, liveness_probe_failures, resharding_start, resharding_finish in nodes_data:
+            assert wait.wait_for(
+                func=lambda: list(resharding_start),
+                step=1,
+                timeout=300,
+                throw_exc=False,
+                text=f"Waiting for the start of resharding on the '{node.name}' node.",
+            ), f"Start of resharding hasn't been detected on the '{node.name}' node."
+            resharding_started = time.time()
+            self.log.debug("Resharding has been started on the '%s' node.", node.name)
+
+            # Wait for the end of resharding
+            assert wait.wait_for(
+                func=lambda: list(resharding_finish),
+                step=3,
+                timeout=1800,
+                throw_exc=False,
+                text=f"Waiting for the finish of resharding on the '{node.name}' node.",
+            ), f"Finish of the resharding hasn't been detected on the '{node.name}' node."
+            self.log.debug("Resharding has been finished successfully on the '%s' node.", node.name)
+
+            # Calculate the time spent for resharding. We need to have it be bigger than 2minutes
+            # because it is the timeout of the liveness probe for Scylla pods.
+            resharding_time = time.time() - resharding_started
+            if resharding_time < 120:
+                self.log.warning(
+                    "Resharding was too fast - '%s's (<120s) on the '%s' node. So, nemesis didn't cover the case.",
+                    resharding_time,
+                    node.name,
+                )
+            else:
+                self.log.info(
+                    "Resharding took '%s's on the '%s' node. It is enough to cover the case.",
+                    resharding_time,
+                    node.name,
+                )
+
+            # Check that liveness probe didn't report any errors
+            # https://github.com/scylladb/scylla-operator/issues/894
+            liveness_probe_failures_return = list(liveness_probe_failures)
+            assert not liveness_probe_failures_return, (
+                f"There are liveness probe failures: {liveness_probe_failures_return}"
+            )
+
+        self.log.info("Resharding has successfully ended on whole Scylla cluster.")
+
+    def disrupt_nodetool_flush_and_reshard_on_kubernetes(self):
+        """Covers https://github.com/scylladb/scylla-operator/issues/894"""
+        # NOTE: To check resharding we don't need to trigger it on all the nodes,
+        #       so, pick up only one K8S cluster and only if it is EKS.
+        if not self._is_it_on_kubernetes():
+            raise UnsupportedNemesis("It is supported only on kubernetes")
+        # If tablets in use, skipping resharding since it is not supported.
+        if is_tablets_feature_enabled(self.target_node):
+            if SkipPerIssues("https://github.com/scylladb/scylladb/issues/16739", params=self.tester.params):
+                raise UnsupportedNemesis("https://github.com/scylladb/scylladb/issues/16739")
+
+        dc_idx = 0
+        for node in self.cluster.nodes:
+            if hasattr(node.k8s_cluster, "eks_cluster_version") and node.scylla_shards >= 7:
+                dc_idx = node.dc_idx
+
+                # Calculate new value for the CPU cores dedicated for Scylla pods
+                current_cpus = convert_cpu_value_from_k8s_to_units(node.k8s_cluster.scylla_cpu_limit)
+                new_cpus = convert_cpu_units_to_k8s_value(current_cpus + (1 if current_cpus <= 1 else -1))
+                break
+        else:
+            # NOTE: bug https://github.com/scylladb/scylla-operator/issues/1077 reproduces better
+            #       on slower machines with smaller amount number of cores.
+            #       So, allow it to run only on fast K8S-EKS backend having at least 7 cores per pod.
+            raise UnsupportedNemesis("https://github.com/scylladb/scylla-operator/issues/1077")
+
+        # Run 'nodetool flush' command
+        self.target_node.run_nodetool("flush -- keyspace1")
+
+        try:
+            # Change number of CPUs dedicated for Scylla pods
+            # and make sure that the resharding process begins and finishes
+            self._verify_resharding_on_k8s(new_cpus, dc_idx)
+        finally:
+            # Return the cpu count back and wait for the resharding begin and finish
+            self._verify_resharding_on_k8s(current_cpus, dc_idx)
+
+    def disrupt_drain_kubernetes_node_then_replace_scylla_node(self):
+        self._disrupt_kubernetes_then_replace_scylla_node("drain_k8s_node")
+
+    def disrupt_terminate_kubernetes_host_then_replace_scylla_node(self):
+        if not self.cluster.params.get("k8s_enable_sni") and SkipPerIssues(
+            "https://github.com/scylladb/scylla-operator/issues/1124", params=self.tester.params
+        ):
+            raise UnsupportedNemesis("https://github.com/scylladb/scylla-operator/issues/1124")
+        self._disrupt_kubernetes_then_replace_scylla_node("terminate_k8s_host")
+
+    def _disrupt_kubernetes_then_replace_scylla_node(self, disruption_method):
+        if not self._is_it_on_kubernetes():
+            raise UnsupportedNemesis("Supported only on kubernetes")
+        node = self.target_node
+        InfoEvent(f"Running {disruption_method} on K8S node that hosts {node} scylla pod").publish()
+        old_uid = node.k8s_pod_uid
+
+        neighbour_scylla_pods = self._get_neighbour_scylla_pods(scylla_pod=node)
+
+        self.log.info(
+            "Running '%s' method on the '%s' K8S node that hosts '%s' target pod (uid=%s)and '%s' neighbour pods.",
+            disruption_method,
+            node.pod_spec.node_name,
+            node,
+            old_uid,
+            [
+                f"{neighbour_scylla_pod.metadata.namespace}/{neighbour_scylla_pod.metadata.name}"
+                for neighbour_scylla_pod in neighbour_scylla_pods
+            ],
+        )
+        with DbNodeLogger(self.cluster.nodes, " ".join(disruption_method.split("_")), target_node=node):
+            getattr(node, disruption_method)()
+        node.wait_till_k8s_pod_get_uid(ignore_uid=old_uid)
+        old_uid = node.k8s_pod_uid
+
+        self.log.info("Mark %s (uid=%s) to be replaced", node, old_uid)
+        node.wait_for_svc()
+        with DbEventsFilter(
+            db_event=DatabaseLogEvent.DATABASE_ERROR,
+            # NOTE: ignore following expected error messages:
+            #       'init - Startup failed: seastar::sleep_aborted (Sleep is aborted)'
+            #       'init - Startup failed: seastar::gate_closed_exception (gate closed)'
+            line="init - Startup failed: seastar",
+        ):
+            node.mark_to_be_replaced()
+            self._kubernetes_wait_till_node_up_after_been_recreated(node, old_uid=old_uid)
+
+        # NOTE: wait for all other neighbour pods become ready
+        for neighbour_scylla_pod in neighbour_scylla_pods:
+            KubernetesOps.wait_for_pod_readiness(
+                kluster=node.k8s_cluster,
+                pod_name=neighbour_scylla_pod.metadata.name,
+                namespace=neighbour_scylla_pod.metadata.namespace,
+                # TODO: calculate timeout based on the data size and load
+                pod_readiness_timeout_minutes=30,
+            )
+
+    def disrupt_drain_kubernetes_node_then_decommission_and_add_scylla_node(self):
+        self._disrupt_kubernetes_then_decommission_and_add_scylla_node("drain_k8s_node")
+
+    def disrupt_terminate_kubernetes_host_then_decommission_and_add_scylla_node(self):
+        self._disrupt_kubernetes_then_decommission_and_add_scylla_node("terminate_k8s_host")
+
+    def _disrupt_kubernetes_then_decommission_and_add_scylla_node(self, disruption_method):
+        if not self._is_it_on_kubernetes():
+            raise UnsupportedNemesis("Supported only on kubernetes")
+        self.set_target_node(
+            # NOTE: pick up a new target node only in the same region to reduce possible confusion
+            #       during the debug process in case of a failure.
+            dc_idx=self.target_node.dc_idx,
+            rack=random.choice(list(self.cluster.racks)),
+            allow_only_last_node_in_rack=True,
+        )
+        node = self.target_node
+
+        neighbour_scylla_pods = self._get_neighbour_scylla_pods(scylla_pod=node)
+        InfoEvent(f"Running {disruption_method} on K8S node that hosts {self.target_node}").publish()
+        self.log.info(
+            "Running '%s' method on the '%s' K8S node that hosts '%s' target pod and '%s' neighbour pods.",
+            disruption_method,
+            node.pod_spec.node_name,
+            node,
+            [
+                f"{neighbour_scylla_pod.metadata.namespace}/{neighbour_scylla_pod.metadata.name}"
+                for neighbour_scylla_pod in neighbour_scylla_pods
+            ],
+        )
+        with DbNodeLogger(self.cluster.nodes, " ".join(disruption_method.split("_")), target_node=node):
+            getattr(node, disruption_method)()
+
+        self.log.info("Decommission %s", node)
+        with DbNodeLogger(self.cluster.nodes, "decommission node", target_node=node):
+            dc_topology_rf_change = self.cluster.decommission(node, timeout=MAX_TIME_WAIT_FOR_DECOMMISSION)
+
+        new_node = self.add_new_nodes(count=1, rack=node.rack)[0]
+        if dc_topology_rf_change:
+            dc_topology_rf_change.revert_to_original_keyspaces_rf(node_to_wait_for_balance=new_node)
+
+        # NOTE: wait for all other neighbour pods become ready
+        for neighbour_scylla_pod in neighbour_scylla_pods:
+            KubernetesOps.wait_for_pod_readiness(
+                kluster=node.k8s_cluster,
+                pod_name=neighbour_scylla_pod.metadata.name,
+                namespace=neighbour_scylla_pod.metadata.namespace,
+                # TODO: calculate timeout based on the data size and load
+                pod_readiness_timeout_minutes=30,
+            )
+
+    def _get_neighbour_scylla_pods(self, scylla_pod):
+        return []
+
+    def disrupt_replace_scylla_node_on_kubernetes(self):
+        if not self._is_it_on_kubernetes():
+            raise UnsupportedNemesis("OperatorNodeReplace is supported only on kubernetes")
+        old_uid = self.target_node.k8s_pod_uid
+        self.log.info("TerminateNode %s", self.target_node)
+        self.log.info("Mark %s to be replaced", self.target_node)
+        self.target_node.wait_for_svc()
+        self.target_node.mark_to_be_replaced()
+        self._kubernetes_wait_till_node_up_after_been_recreated(self.target_node, old_uid=old_uid)
+
+    def _kubernetes_wait_till_node_up_after_been_recreated(self, node, old_uid=None):
+        node.wait_till_k8s_pod_get_uid(ignore_uid=old_uid)
+        self.log.info("Wait till %s is ready", node)
+        node.wait_for_pod_readiness()
+
+    def disrupt_terminate_and_replace_node(self):
+        with self.action_log_scope(f"Terminate and replace {self.target_node.name} node"):
+            self._terminate_and_replace_node()
+
+    def _terminate_and_replace_node(self):
+        def get_node_state(node_ip: str) -> List["str"] | None:
+            """Gets node state by IP address from nodetool status response"""
+            status = self.cluster.get_nodetool_status()
+            states = [val["state"] for dc in status.values() for ip, val in dc.items() if ip == node_ip]
+            return states[0] if states else None
+
+        # using "Replace a Dead Node" procedure from http://docs.scylladb.com/procedures/replace_dead_node/
+        old_node_ip = self.target_node.ip_address
+        host_id = self.target_node.host_id
+        is_old_node_seed = self.target_node.is_seed
+        InfoEvent(message="StartEvent - Terminate node and wait 5 minutes").publish()
+        with suppress_expected_unavailability_errors():
+            self.terminate_node(target_node=self.target_node)
+            time.sleep(300)  # Sleeping for 5 mins to let the cluster live with a missing node for a while
+            assert get_node_state(old_node_ip) == "DN", "Removed node state should be DN"
+            InfoEvent(message="FinishEvent - target_node was terminated").publish()
+            new_node = self.replace_node(
+                host_id, rack=self.target_node.rack, is_zero_node=self.target_node._is_zero_token_node
+            )
+        try:
+            if new_node.get_scylla_config_param("enable_repair_based_node_ops") == "false":
+                InfoEvent(message="StartEvent - Run repair on new node").publish()
+                self.run_repair()
+                InfoEvent(message="FinishEvent - Finished running repair on new node").publish()
+
+            # wait until node gives up on the old node, the default timeout is `ring_delay_ms: 300000`
+            # scylla: [shard 0] gossip - FatClient 10.0.22.115 has been silent for 30000ms, removing from gossip
+            @retrying(n=20, sleep_time=20, allowed_exceptions=(AssertionError,))
+            def wait_for_old_node_to_removed():
+                state = get_node_state(old_node_ip)
+                if old_node_ip == new_node.ip_address:
+                    assert state == "UN", (
+                        f"New node with the same IP as removed one should be in UN state but was: {state}"
+                    )
+                else:
+                    assert state is None, (
+                        f"Old node should have been removed from status but it wasn't. State was: {state}"
+                    )
+
+            wait_for_old_node_to_removed()
+
+        finally:
+            if is_old_node_seed:
+                new_node.set_seed_flag(True)
+                self.cluster.update_seed_provider()
+
+    @decorate_with_context(suppress_expected_unavailability_errors)
+    def disrupt_kill_scylla(self):
+        self._kill_scylla_daemon()
+
+    def disrupt_no_corrupt_repair(self):
+        if SkipPerIssues("https://github.com/scylladb/scylladb/issues/18059", self.tester.params):
+            raise UnsupportedNemesis("Disabled due to https://github.com/scylladb/scylladb/issues/18059 not fixed yet")
+
+        # prepare test tables and fill test data
+        self.actions_log.info("Preparing test tables")
+        for i in range(10):
+            self._prepare_test_table(ks=f"drop_table_during_repair_ks_{i}")
+            self.cluster.wait_for_schema_agreement()
+
+        self.log.debug("Start repair target_node in background")
+        with (
+            ignore_drop_table_during_repair_errors(),
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="NodeToolRepairThread") as thread_pool,
+        ):
+            thread = thread_pool.submit(partial(self.run_repair_nodetool, nodes=[self.target_node]))
+            try:
+                # drop test tables one by one during repair
+                for i in range(10):
+                    time.sleep(random.randint(0, 300))
+                    with self.cluster.cql_connection_patient(self.target_node, connect_timeout=600) as session:
+                        self.actions_log.info(f"Dropping table drop_table_during_repair_ks_{i}.standard1")
+                        session.execute(
+                            SimpleStatement(f"DROP TABLE drop_table_during_repair_ks_{i}.standard1"), timeout=300
+                        )
+            finally:
+                thread.result()
+
+    def _major_compaction(self):
+        with (
+            adaptive_timeout(Operations.MAJOR_COMPACT, self.target_node, timeout=8000),
+            self.action_log_scope(f"Major compaction on {self.target_node.name} node"),
+        ):
+            self.target_node.run_nodetool("compact")
+
+    def disrupt_major_compaction(self):
+        self._major_compaction()
+
+    def disrupt_load_and_stream(self):
+        # Checking the columns number of keyspace_refresh.standard1
+        self.log.debug("Prepare keyspace_refresh.standard1 if it does not exist")
+        self._prepare_test_table(ks="keyspace_refresh")
+        column_num = SstableLoadUtils.calculate_columns_count_in_table(
+            self.target_node, keyspace_name="keyspace_refresh"
+        )
+
+        # Run load-and-stream test on regular standard1 table of cassandra-stress.
+        if column_num < 5:
+            raise UnsupportedNemesis("Schema doesn't match the snapshot, not uploading")
+
+        test_data = SstableLoadUtils.get_load_test_data_inventory(column_num, big_sstable=False, load_and_stream=True)
+
+        result = self.target_node.run_nodetool(sub_cmd="cfstats", args="keyspace_refresh.standard1")
+
+        if result is None or result.exit_status != 0:
+            raise UnsupportedNemesis("cfstats failed for keyspace_refresh.standard1, table may not exist yet")
+
+        map_files_to_node = SstableLoadUtils.distribute_test_files_to_cluster_nodes(
+            nodes=self.cluster.data_nodes, test_data=test_data
+        )
+        for sstables_info, load_on_node in map_files_to_node:
+            self.actions_log.info(f"Uploading sstables to {load_on_node.name}")
+            SstableLoadUtils.upload_sstables(
+                load_on_node, test_data=sstables_info, keyspace_name="keyspace_refresh", table_name="standard1"
+            )
+            # NOTE: on K8S logs may appear with a delay, so add a bigger timeout for it.
+            #       See https://github.com/scylladb/scylla-cluster-tests/issues/6314
+            kwargs = {"start_timeout": 1800, "end_timeout": 1800} if self._is_it_on_kubernetes() else {}
+            with self.action_log_scope(f"Loading and streaming sstables on {load_on_node.name} node"):
+                SstableLoadUtils.run_load_and_stream(load_on_node, **kwargs)
+
+    def disrupt_nodetool_refresh(self, big_sstable: bool = False):
+        # Checking the columns number of keyspace_refresh.standard1
+        self.log.debug("Prepare keyspace_refresh.standard1 if it does not exist")
+        self._prepare_test_table(ks="keyspace_refresh")
+        column_num = SstableLoadUtils.calculate_columns_count_in_table(
+            self.target_node, keyspace_name="keyspace_refresh", table_name="standard1"
+        )
+
+        # Note: when issue #6617 is fixed, we can try to load snapshot (cols=5) to a table (1 < cols < 5),
+        #       expect that refresh will fail (no serious db error).
+        if 1 < column_num < 5:
+            raise UnsupportedNemesis("Schema doesn't match the snapshot, not uploading")
+
+        test_data = SstableLoadUtils.get_load_test_data_inventory(
+            column_num, big_sstable=big_sstable, load_and_stream=False
+        )
+
+        result = self.target_node.run_nodetool(sub_cmd="cfstats", args="keyspace_refresh.standard1")
+
+        if result is None or result.exit_status != 0:
+            raise UnsupportedNemesis("cfstats failed for keyspace_refresh.standard1, table may not exist yet")
+
+        key = "0x32373131364f334f3830"
+        # Check one special key before refresh, we will verify refresh by query in the end
+        # Note: we can't DELETE the key before refresh, otherwise the old sstable won't be loaded
+        #       TRUNCATE can be used the clean the table, but we can't do it for keyspace_refresh.standard1
+        query_verify = f"SELECT * FROM keyspace_refresh.standard1 WHERE key={key}"
+        result = self.target_node.run_cqlsh(query_verify)
+        if "(0 rows)" in result.stdout:
+            self.log.debug("Key %s does not exist before refresh", key)
+        else:
+            self.log.debug("Key %s already exists before refresh", key)
+
+        # Executing rolling refresh one by one
+        shards_num = self.cluster.data_nodes[0].scylla_shards
+        for node in self.cluster.data_nodes:
+            SstableLoadUtils.upload_sstables(
+                node,
+                test_data=test_data[0],
+                table_name="standard1",
+                is_cloud_cluster=self.cluster.params.get("db_type") == "cloud_scylla",
+            )
+            with self.action_log_scope(f"Running nodetool refresh on {node.name} node"):
+                system_log_follower = SstableLoadUtils.run_refresh(node, test_data=test_data[0])
+            # NOTE: resharding happens only if we have more than 1 core.
+            #       We may have 1 core in a K8S setup.
+            # If tablets in use, skipping resharding validation since it doesn't work the same as vnodes
+            if shards_num > 1 and not is_tablets_feature_enabled(self.cluster.data_nodes[0]):
+                self.actions_log.info(f"Validating resharding after refresh on {node.name}")
+                SstableLoadUtils.validate_resharding_after_refresh(node=node, system_log_follower=system_log_follower)
+
+        # Verify that the special key is loaded by SELECT query
+        result = self.target_node.run_cqlsh(query_verify)
+        assert "(1 rows)" in result.stdout, f"The key {key} is not loaded by `nodetool refresh`"
+
+    def _k8s_fake_enospc_error(self, node):
+        """Fakes ENOSPC error for scylla container (for /var/lib/scylla dir) using chaos-mesh without filling up disk."""
+        if SkipPerIssues("https://scylladb.atlassian.net/browse/SCT-1265", params=self.tester.params):
+            raise UnsupportedNemesis("Fake ENOSPC on K8S is broken, see https://scylladb.atlassian.net/browse/SCT-1265")
+
+        if not node.k8s_cluster.chaos_mesh.initialized:
+            raise UnsupportedNemesis("Chaos Mesh is not installed. Set 'k8s_use_chaos_mesh' config option to 'true'")
+        no_space_errors_in_log = node.follow_system_log(patterns=["No space left on device"])
+        try:
+            experiment = IOFaultChaosExperiment(
+                node,
+                duration="300s",
+                error=DiskError.NO_SPACE_LEFT_ON_DEVICE,
+                error_probability=100,
+                methods=["write", "flush"],
+                volume_path="/var/lib/scylla",
+            )
+            with self.action_log_scope(f"Starting IOFault (NO_SPACE_LEFT_ON_DEVICE) experiment on {node.name} node"):
+                experiment.start()
+                experiment.wait_until_finished()
+            # wait some time before restarting to prevent supervisorctl error.
+            time.sleep(30)
+        finally:
+            no_space_errors = list(no_space_errors_in_log)
+            self.actions_log.info(f"Restarting scylla-server on {node.name}")
+            node.restart_scylla_server(verify_up_after=True)
+            assert no_space_errors, "There are no 'No space left on device' errors in db log during enospc disruption."
+
+    def disrupt_nodetool_enospc(self, sleep_time=30, all_nodes=False):
+        if ComparableScyllaVersion(self.target_node.scylla_version) > "2025.3.99" and SkipPerIssues(
+            "https://scylladb.atlassian.net/browse/SCYLLADB-481", params=self.tester.params
+        ):
+            raise UnsupportedNemesis(
+                "Skipped on 2025.4+ while https://scylladb.atlassian.net/browse/SCYLLADB-481 is open."
+                " See https://scylladb.atlassian.net/browse/SCT-1261"
+            )
+        if all_nodes:
+            nodes = self.cluster.data_nodes
+            InfoEvent(f"Enospc test on {[n.name for n in nodes]}").publish()
+        else:
+            nodes = [self.target_node]
+
+        for node in nodes:
+            with ignore_no_space_errors(node=node):
+                if self._is_it_on_kubernetes():
+                    self._k8s_fake_enospc_error(node)
+                else:
+                    result = node.remoter.run("cat /proc/mounts")
+                    if "/var/lib/scylla" not in result.stdout:
+                        self.log.error("Scylla doesn't use an individual storage, skip enospc test")
+                        continue
+
+                    try:
+                        with DbNodeLogger(self.cluster.nodes, "fill disk space", target_node=node):
+                            self.actions_log.info(f"Filling disk space to reach enospc error on {node.name}")
+                            reach_enospc_on_node(target_node=node)
+                    finally:
+                        with DbNodeLogger(self.cluster.nodes, "clean disk space", target_node=node):
+                            self.actions_log.info(f"Cleaning disk space with scylla restart on {node.name}")
+                            clean_enospc_on_node(target_node=node, sleep_time=sleep_time)
+
+    def disrupt_end_of_quota_nemesis(self, sleep_time=30):
+        """
+        Nemesis flow
+        ---------------------
+        1. Enable quota on the node.
+        2. Check disk usage.
+        3. Define quota size same as disk usage + 3GB.
+        4. Approach end of quota in a loop with fallocate file that takes 90% of quota size each iteration.
+        5. Wait for end of quota message to appear in the log - "Disk quota exceeded" / Except I/O Error if happens.
+        6. Remove the sparse files.
+        7. Remove the quota by setting it to 0.
+        8. Restart scylla server.
+        9. Verify scylla is up.
+        """
+        # Temporary disable due to https://github.com/scylladb/scylla-enterprise/issues/3736
+        if SkipPerIssues("https://github.com/scylladb/scylla-enterprise/issues/3736", self.tester.params):
+            raise UnsupportedNemesis("Disabled due to https://github.com/scylladb/scylla-enterprise/issues/3736")
+
+        node = self.target_node
+        result = node.remoter.run("cat /proc/mounts")
+        if "/var/lib/scylla" not in result.stdout:
+            raise UnsupportedNemesis("Scylla doesn't use an individual storage, skip end of quota test")
+        self.actions_log.info(f"enabling quota on node {node.name}")
+        enable_quota_on_node(node)
+        quota_enabled = is_quota_enabled_on_node(node)
+        if not quota_enabled:
+            raise QuotaConfigurationFailure("Failed to configure quota on the cluster")
+
+        with ignore_disk_quota_exceeded_errors(node):
+            with configure_quota_on_node_for_scylla_user_context(node) as quota_size:
+                self.actions_log.info(f"reach end of quota on node {node.name}")
+                write_data_to_reach_end_of_quota(node, quota_size)
+            LOGGER.debug("Sleep 15 seconds before restart scylla-server")
+            time.sleep(15)
+            self.actions_log.info(f"Restarting scylla on {node.name}")
+            node.restart_scylla_server()
+            node.wait_db_up()
+
+    # Nemesis running code
+    def execute_nemesis(self, nemesis: NemesisBaseClass):
+        """Runs selected disrupt method"""
+        assert nemesis.runner == self, "Nemesis needs to be initialized with the same runner that executes it"
+        class_name = nemesis.__class__.__name__
+        target_pool_type = getattr(nemesis, DISRUPT_POOL_PROPERTY_NAME, DISRUPT_DEFAULT_POOL)
+
+        # Skip health check if previous nemesis was skipped to avoid wasting 2+ hours on large clusters
+        last_event = self.last_nemesis_event
+        if last_event and last_event.is_skipped:
+            self.log.info(
+                "Skipping health check: previous nemesis '%s' was skipped (reason: %s)",
+                last_event.nemesis_name,
+                last_event.skip_reason,
+            )
+        else:
+            self.cluster.check_cluster_health()
+        start_time = time.time()
+
+        nemesis_event = None
+        self.current_disruption = unique_disruption_name(class_name)
+        disruption_name = self.base_disruption_name
+        raise_error = None
+        self.set_target_node_pool_type(target_pool_type)
+        try:
+            self.set_target_node()
+            with (
+                ignore_audit_log_timeouts() if nemesis.disruptive else contextlib.nullcontext(),
+                DisruptionEvent(
+                    nemesis_name=disruption_name, node=self.target_node, publish_event=True
+                ) as nemesis_event,
+                self.actions_log.action_scope(f"Disruption {class_name} on {self.target_node.name}"),
+                self.argus_submit(
+                    nemesis_name=class_name,
+                    start_time=start_time,
+                    nemesis_event=nemesis_event,
+                    description=nemesis.description(),
+                ),
+                self.verify_nodes(),
+                self.tester.run_nemesis_hooks(),
+                self.metrics_srv.event(class_name),
+            ):
+                self.log_on_all_nodes(
+                    f"Started disruption {class_name} ({disruption_name} nemesis) on the target node '{self.target_node!s}'"
+                )
+                try:
+                    nemesis.disrupt()
+                except (UnsupportedNemesis, MethodVersionNotFound) as exp:
+                    nemesis_event.skip(skip_reason=str(exp))
+                    raise_error = exp
+                except KillNemesis as exp:
+                    if self.tester.get_event_summary().get("CRITICAL", 0):
+                        nemesis_event.add_simple_error("Killed by tearDown - test fail", traceback.format_exc())
+                    else:
+                        nemesis_event.skip(skip_reason="Killed by tearDown - test success")
+                    raise_error = exp
+                except Exception as details:  # noqa: BLE001
+                    nemesis_event.add_simple_error(str(details), traceback.format_exc())
+                    self.error_list.append(str(details))
+                    self.log.error("Unhandled exception in method %s", nemesis.disrupt, exc_info=True)
+                finally:
+                    self.last_nemesis_event = nemesis_event
+                    end_time = time.time()
+                    time_elapsed = int(end_time - start_time)
+                    nemesis_event.duration = time_elapsed
+
+                    # Build log_info once from nemesis_event — single source of truth
+                    log_info = {
+                        "start": int(start_time),
+                        "end": int(end_time),
+                        "duration": time_elapsed,
+                        "node": str(self.target_node),
+                        "subtype": str(nemesis_event.nemesis_status.value),
+                    }
+                    status = True
+                    if nemesis_event.severity == Severity.ERROR:
+                        log_info["error"] = nemesis_event.errors[-1]
+                        log_info["full_traceback"] = nemesis_event.full_traceback
+                        status = False
+                    if nemesis_event.is_skipped:
+                        log_info["skip_reason"] = nemesis_event.skip_reason
+
+                    self.duration_list.append(time_elapsed)
+                    self.operation_log.append({"operation": disruption_name, **log_info})
+                    self.log.debug("%s duration -> %s s", disruption_name, time_elapsed)
+                    self.log.info("log_info: %s", log_info)
+                    self.update_stats(disruption_name, status, log_info)
+
+                    self.log_on_all_nodes(
+                        f"Finished disruption {class_name} ({disruption_name} nemesis) with status '{nemesis_event.nemesis_status}'"
+                    )
+        finally:
+            self.set_target_node_pool_type(DISRUPT_DEFAULT_POOL)
+            self.node_allocator.unset_running_nemesis_from_all_nodes(self.current_disruption)
+            self.target_node = None
+            self.current_disruption = None
+
+        if raise_error:
+            if isinstance(raise_error, (UnsupportedNemesis, MethodVersionNotFound)):
+                self.consecutive_skips[disruption_name] = self.consecutive_skips.get(disruption_name, 0) + 1
+            raise raise_error
+        self.consecutive_skips.clear()
+
+    def build_disruptions_by_selector(self, nemesis_selector: str | None = None):
+        """
+        Filter available disruptions according to the logical phrase
+
+        nemesis_selector: Logical phrase selector to filter available disruption methods.
+        To be able to be filtered, method needs to have corresponding class.
+        Usually retrieved from the test yaml by using the "nemesis_selector", more about nemesis_selector behaviour in sct_config.py
+        """
+        if self._is_it_on_kubernetes():
+            if nemesis_selector:
+                nemesis_selector = nemesis_selector + " and kubernetes"
+            else:
+                nemesis_selector = "kubernetes"
+        subclasses = self.nemesis_registry.filter_subclasses(nemesis_selector)
+        disruptions = []
+        for subclass in subclasses:
+            try:
+                disruptions.append(subclass(runner=self))
+            except Exception as e:  # noqa: BLE001
+                self.log.warning(f"Error while initializing nemesis {subclass.__name__}, ignoring: {e}")
+        return disruptions
+
+    def precheck_nemesis(self) -> list[tuple[str, str]]:
+        """Evaluate precheck() on every nemesis in disruptions_list, prune the
+        infeasible ones, and report each exclusion.
+
+        Called once from run() before the execution loop starts. A nemesis whose
+        precheck(node) returns a reason string is excluded and reported as SKIPPED; one
+        whose precheck(node) raises is excluded and reported as FAILED (a broken
+        precheck() is a test error, not an intentional skip).
+
+        Updates self.disruptions_list in place to keep only runnable nemesis and
+        returns the list of (name, reason) exclusions. Each class is evaluated and
+        reported at most once — when nemesis_multiply_factor > 1 the disruptions_list
+        may contain multiple instances of the same class, but precheck() is invariant
+        so only the first instance triggers the call and the report; subsequent copies
+        reuse the cached result without a repeat precheck() call or duplicate Argus call.
+        """
+        runnable = []
+        excluded: list[tuple[str, str]] = []
+        results: dict[str, tuple[str | None, bool, str]] = {}  # class name -> (skip_reason, is_error, tb)
+        start_time = time.time()
+        precheck_node = self.cluster.nodes[0]
+        for nemesis in self.disruptions_list:
+            name = nemesis.__class__.__name__
+            if name in results:
+                skip_reason, is_error, captured_tb = results[name]
+                if skip_reason is None:
+                    runnable.append(nemesis)
+                continue
+            try:
+                skip_reason = nemesis.precheck(node=precheck_node)
+                is_error = False
+                captured_tb = ""
+            except Exception as e:  # noqa: BLE001
+                skip_reason = str(e)
+                captured_tb = traceback.format_exc()
+                is_error = True
+            results[name] = (skip_reason, is_error, captured_tb)
+            if skip_reason is None:
+                runnable.append(nemesis)
+                continue
+            self.log.warning("Nemesis %s excluded by precheck: %s", name, skip_reason)
+            excluded.append((name, skip_reason))
+            with (
+                DisruptionEvent(nemesis_name=name, node=None, publish_event=True) as event,
+                self.argus_submit(
+                    nemesis_name=name,
+                    start_time=start_time,
+                    nemesis_event=event,
+                    description=nemesis.description(),
+                    node=precheck_node,
+                ),
+            ):
+                if is_error:
+                    event.add_simple_error(skip_reason, captured_tb)
+                else:
+                    event.skip(skip_reason=skip_reason)
+        self.disruptions_list = runnable
+        return excluded
+
+    def build_disruptions_by_name(self, disrupt_methods: List[str]):
+        """Builds list of available disruptions according to class names, honoring the
+        active nemesis_selector.
+
+        Raises if a name matches no known nemesis class (a typo, or a class that was
+        renamed or split). A name that exists but is excluded by the active selector (for
+        example a non-kubernetes nemesis while running on a kubernetes backend, where
+        build_disruptions_by_selector ANDs in "kubernetes") is expected and is skipped with
+        a warning instead. Raises if the selector excludes every requested name.
+        """
+        requested = set(disrupt_methods)
+        known = {cls.__name__ for cls in self.nemesis_registry.get_subclasses()}
+        if unknown := requested - known:
+            raise ValueError(f"Unknown nemesis class names in {disrupt_methods}: {sorted(unknown)}")
+
+        method_selector = " or ".join(disrupt_methods)
+        selector = f"{self.nemesis_selector} and ({method_selector})" if self.nemesis_selector else method_selector
+        filtered = self.build_disruptions_by_selector(selector)
+        by_name = {func.__class__.__name__: func for func in filtered}
+
+        if excluded_by_selector := requested - by_name.keys():
+            self.log.warning(
+                "Nemesis excluded by active selector %r: %s", self.nemesis_selector, sorted(excluded_by_selector)
+            )
+        if not by_name:
+            raise ValueError(f"No nemesis left from {disrupt_methods} under selector {self.nemesis_selector!r}")
+        return list(by_name.values())
+
+    @property
+    def nemesis_selector(self) -> str:
+        # None means selector wasn't provided explicitly for this runner instance.
+        # In that case, fall back to config-level selector (if any) for direct instantiation paths
+        # such as `sct.py nemesis-list`. An explicit empty string means "run all nemeses".
+        if self._nemesis_selector is not None:
+            return self._nemesis_selector
+
+        params_selector = self.cluster.params.get("nemesis_selector")
+        if isinstance(params_selector, list):
+            return params_selector[0] if params_selector else ""
+        return params_selector or ""
+
+    @nemesis_selector.setter
+    def nemesis_selector(self, value: Optional[str]):
+        self._nemesis_selector = value
+
+    @property
+    def _disruption_list_names(self):
+        """Returns name of all collected nemesis"""
+        return [nemesis.__class__.__name__ for nemesis in self.disruptions_list]
+
+    def shuffle_list_of_disruptions(self, disruption_list: List, nemesis_multiply_factor: int | None = None):
+        """
+        Randomizes list of disruptions
+
+        nemesis_multiply_factor: How many times to multiply the original list before shuffle
+        Useful for increasing probability of the same nemesis twice in a row
+        Usually retrieved from the test yaml by using the "nemesis_selector", more about nemesis_selector behaviour in sct_config.py
+        """
+        self.log.debug(f"nemesis_seed to be used is {self.nemesis_seed}")
+        self.log.debug(f"nemesis stack BEFORE SHUFFLE is {[nemesis.__class__.__name__ for nemesis in disruption_list]}")
+        nemesis_multiply_factor = nemesis_multiply_factor or self.cluster.params.get("nemesis_multiply_factor") or 1
+        multipled_disruption_list = disruption_list * nemesis_multiply_factor
+        self.random.shuffle(multipled_disruption_list)
+        self.log.info(
+            f"List of Nemesis to execute: {[nemesis.__class__.__name__ for nemesis in multipled_disruption_list]}"
+        )
+        return multipled_disruption_list
+
+    @cached_property
+    def infinite_cycle(self):
+        """Returns infinite cycle of all nemesis"""
+        return itertools.cycle(self.disruptions_list)
+
+    def call_next_nemesis(self):
+        """Calls next nemesis in the order"""
+        assert self.disruptions_list, "no nemesis were selected"
+        self.execute_nemesis(nemesis=next(self.infinite_cycle))
+
+    # End of Nemesis running code
+    @latency_calculator_decorator(legend="Run repair process with nodetool repair", cycle_name="repair_nodetool_repair")
+    def run_repair_nodetool(
+        self,
+        nodes: list,
+        publish_event=True,
+        timeout=HOUR_IN_SEC * 3,
+        incremental_mode: RepairIncrementalMode | None = None,
+    ):
+        """
+        Execute a repair using Nodetool, which runs both vnode repair (repair) and tablet repairs (cluster repair)
+
+        The command timeout is the repair adaptive timeout: the given `timeout` scaled by the
+        `adaptive_timeout_multipliers` config param (`{repair: N}`), so tests with longer repairs
+        tune it per-test yaml. On expiry the command fails and a SoftTimeoutEvent is emitted.
+
+        `incremental_mode` applies to tablet repair only.
+        """
+        for node in nodes:
+            with (
+                adaptive_timeout(Operations.REPAIR, node, timeout=timeout) as repair_timeout,
+                self.action_log_scope(f"nodetool repair on {node.name} node"),
+            ):
+                node.run_nodetool(
+                    sub_cmd="repair",
+                    publish_event=publish_event,
+                    timeout=repair_timeout,
+                    long_running=True,
+                    retry=0,
+                )
+
+        target_node = nodes[0]
+        if is_tablets_feature_enabled(target_node):
+            args = f"--incremental-mode {incremental_mode}" if incremental_mode else ""
+            with (
+                temporarily_disable_auto_repair(target_node),
+                adaptive_timeout(Operations.REPAIR, target_node, timeout=timeout) as repair_timeout,
+                self.action_log_scope("nodetool cluster repair", target=target_node.name),
+            ):
+                target_node.run_nodetool(
+                    sub_cmd="cluster repair",
+                    args=args,
+                    publish_event=publish_event,
+                    timeout=repair_timeout,
+                    long_running=True,
+                    retry=0,
+                )
+
+    @latency_calculator_decorator(legend="Run repair process through Scylla manager", cycle_name="_mgmt_repair_cli")
+    def run_repair_manager(
+        self,
+        ignore_down_hosts: bool = False,
+        timeout=HOUR_IN_SEC * 3,
+        incremental_mode: RepairIncrementalMode | None = None,
+    ):
+        """
+        Execute a repair using Scylla Manager, which repairs entire cluster.
+        ignore_down_hosts: If True, consider only nodes that are up and normal.
+        """
+        mgr_cluster = self.cluster.get_cluster_manager()
+        with (
+            self.node_allocator.run_nemesis(nemesis_label="ManagerRepair") as verification_node,
+            temporarily_disable_auto_repair(verification_node),
+            self.action_log_scope("Scylla Manager repair task"),
+        ):
+            mgr_task = mgr_cluster.create_repair_task(
+                ignore_down_hosts=ignore_down_hosts, incremental_mode=incremental_mode
+            )
+            try:
+                task_final_status = mgr_task.wait_and_get_final_status(timeout=timeout)
+            except WaitForTimeoutError:
+                # A repair left running makes later Manager repairs fail with "another task is running",
+                # and with tablets it keeps the topology busy, which blocks load-and-stream (nodetool refresh).
+                self.log.warning(
+                    "Stopping Scylla Manager repair task %s, it didn't finish in %ss", mgr_task.id, timeout
+                )
+                try:
+                    mgr_task.stop()
+                except Exception:  # noqa: BLE001
+                    self.log.error("Failed to stop Scylla Manager repair task %s", mgr_task.id, exc_info=True)
+                raise
+            if task_final_status != TaskStatus.DONE:
+                progress_full_string = mgr_task.progress_string(
+                    parse_table_res=False, is_verify_errorless_result=True
+                ).stdout
+                if task_final_status != TaskStatus.ERROR_FINAL:
+                    mgr_task.stop()
+                raise ScyllaManagerError(
+                    f"Task: {mgr_task.id} final status is: {task_final_status!s}.\nTask progress string: "
+                    f"{progress_full_string}"
+                )
+            self.actions_log.info(
+                f"Scylla Manager repair task finished with status: {task_final_status}, task id: {mgr_task.id}"
+            )
+
+    def run_repair(self, ignore_down_hosts=False, incremental_mode: RepairIncrementalMode | None = None):
+        """
+        Execute a repair on the specified nodes, disregarding errors that may
+        arise from failed or unavailable nodes during the process.
+        """
+        timeout = HOUR_IN_SEC * 3
+        if not self.cluster.params.get("use_mgmt") and not self.cluster.params.get("use_cloud_manager"):
+            if ignore_down_hosts:
+                with self.node_allocator.run_nemesis(nemesis_label="Repair") as verification_node:
+                    nodes = self.cluster.get_nodes_up_and_normal(verification_node)
+            else:
+                nodes = self.cluster.data_nodes
+
+            self.run_repair_nodetool(nodes=nodes, timeout=timeout, incremental_mode=incremental_mode)
+        else:
+            self.run_repair_manager(
+                ignore_down_hosts=ignore_down_hosts, timeout=timeout, incremental_mode=incremental_mode
+            )
+
+    def repair_nodetool_rebuild(self):
+        with adaptive_timeout(Operations.REBUILD, self.target_node, timeout=HOUR_IN_SEC):
+            self.target_node.run_nodetool("rebuild", long_running=True, retry=0)
+
+    def rebuild_or_repair(self, target_node, reason="", incremental_mode: RepairIncrementalMode | None = None):
+        """
+        Runs rebuild on Vnodes and repair on tablets, as rebuild is not supported for tablets
+        https://github.com/scylladb/scylladb/issues/17575
+        """
+        if is_tablets_feature_enabled(target_node):
+            with self.action_log_scope(f"Run repair (instead of rebuild) on {self.target_node.name}, reason: {reason}"):
+                self.run_repair(incremental_mode=incremental_mode)
+        else:
+            with self.action_log_scope(f"Run rebuild on {self.target_node.name}, reason: {reason}"):
+                self.repair_nodetool_rebuild()
+
+    def nodetool_cleanup_on_all_nodes_parallel(self):
+        # Inner disrupt function for ParallelObject
+        def _nodetool_cleanup(node):
+            InfoEvent("NodetoolCleanupMonkey %s" % node).publish()
+            with adaptive_timeout(Operations.CLEANUP, node, timeout=60):
+                node.run_nodetool(sub_cmd="cleanup", long_running=True, retry=0)
+
+        parallel_objects = ParallelObject(self.cluster.nodes, num_workers=min(32, len(self.cluster.nodes)), timeout=300)
+        with self.action_log_scope("Cleanup all nodes in parallel"):
+            parallel_objects.run(_nodetool_cleanup)
+
+    def disrupt_nodetool_cleanup(self):
+        self.nodetool_cleanup_on_all_nodes_parallel()
+
+    def _prepare_test_table(self, ks="keyspace1"):
+        """Populate ``<ks>.standard1``. Delegates to nemesis.utils.common.prepare_test_table."""
+        prepare_test_table(self.tester, ks=ks, stress_failure_handler=self._nemesis_stress_failure_handler)
+
+    def _nemesis_stress_failure_handler(self, stress_pool, errors):
+        """
+        Error handler for nemesis thread - aborts the nemesis if a stress command failed on all loaders.
+        Redirects to the nemesis.util.common.nemesis_stress_failure_handler for the actual error handling.
+        """
+        return nemesis_stress_failure_handler(self.__class__.__name__, stress_pool, errors)
+
+    def toggle_table_gc_mode(self):
+        """
+        Alters a non-system table tombstone_gc_mode option.
+        Choose the alternate option of 'repair' / 'timeout'
+         (*) The other available values of 'disabled' / 'immediate' are not tested by
+         this nemesis since not applicable to a longevity test.
+        """
+        if SkipPerIssues("https://github.com/scylladb/scylla-enterprise/issues/4082", self.tester.params):
+            raise UnsupportedNemesis("Disabled due to https://github.com/scylladb/scylla-enterprise/issues/4082")
+
+        # This nemesis can not be run on table with RF = 1:
+        #   ConfigurationException: tombstone_gc option with mode = repair not supported for table with RF one or local replication strategy
+        # We do not run tests with local strategy ({'class': 'org.apache.cassandra.locator.LocalStrategy'}), so I do not add this filter
+        if not (
+            all_ks_cfs := self.cluster.get_non_system_ks_cf_list(
+                db_node=self.target_node, filter_func=self.cluster.is_ks_rf_one
+            )
+        ):
+            raise UnsupportedNemesis(
+                "Any table with RF != 1 is not found. disrupt_toggle_table_gc_mode nemesis can't run"
+            )
+
+        keyspace_table = random.choice(all_ks_cfs)
+        keyspace, table = keyspace_table.split(".")
+        current_gc_mode = get_gc_mode(node=self.target_node, keyspace=keyspace, table=table)
+        if current_gc_mode != GcMode.REPAIR:
+            new_gc_mode = GcMode.REPAIR
+        else:
+            new_gc_mode = GcMode.TIMEOUT
+        new_gc_mode_as_dict = {"mode": new_gc_mode.value}
+
+        alter_command_prefix = (
+            "ALTER TABLE "
+            if not is_cf_a_view(node=self.target_node, ks=keyspace, cf=table)
+            else "ALTER MATERIALIZED VIEW "
+        )
+        cmd = alter_command_prefix + f" {keyspace_table} WITH tombstone_gc = {new_gc_mode_as_dict};"
+        self.log.debug("Alter GC mode query to execute: %s", cmd)
+        self.actions_log.info(
+            f"Toggle table GC mode for {keyspace_table} table from {current_gc_mode.value} to {new_gc_mode.value}"
+        )
+        self.target_node.run_cqlsh(cmd)
+
+    def toggle_table_ics(self):
+        """Alters a non-system table compaction strategy from ICS to any-other and vise versa."""
+        if SkipPerIssues("https://github.com/scylladb/scylla-enterprise/issues/4082", self.tester.params):
+            raise UnsupportedNemesis("Disabled due to https://github.com/scylladb/scylla-enterprise/issues/4082")
+
+        all_ks_cfs = self.cluster.get_non_system_ks_cf_list(db_node=self.target_node)
+
+        if not all_ks_cfs:
+            raise UnsupportedNemesis("Non-system keyspace and table are not found. toggle_tables_ics nemesis can't run")
+
+        keyspace_table = random.choice(all_ks_cfs)
+        keyspace, table = keyspace_table.split(".")
+        cur_compaction_strategy = get_compaction_strategy(node=self.target_node, keyspace=keyspace, table=table)
+        if cur_compaction_strategy != CompactionStrategy.INCREMENTAL:
+            new_compaction_strategy = CompactionStrategy.INCREMENTAL
+        else:
+            new_compaction_strategy = random.choice(
+                [strategy for strategy in list(CompactionStrategy) if strategy != CompactionStrategy.INCREMENTAL]
+            )
+        new_compaction_strategy_as_dict = {"class": new_compaction_strategy.value}
+
+        if new_compaction_strategy in [CompactionStrategy.INCREMENTAL, CompactionStrategy.SIZE_TIERED]:
+            for param in get_compaction_random_additional_params(new_compaction_strategy):
+                new_compaction_strategy_as_dict.update(param)
+        alter_command_prefix = (
+            "ALTER TABLE "
+            if not is_cf_a_view(node=self.target_node, ks=keyspace, cf=table)
+            else "ALTER MATERIALIZED VIEW "
+        )
+        cmd = alter_command_prefix + " {keyspace_table} WITH compaction = {new_compaction_strategy_as_dict};".format(
+            **locals()
+        )
+        self.log.debug(f"Toggle table ICS query to execute: {cmd}")
+        self.actions_log.info(
+            f"Toggle table ICS for {keyspace_table} table"
+            f" from {cur_compaction_strategy.value} to {new_compaction_strategy.value}"
+        )
+        try:
+            self.target_node.run_cqlsh(cmd)
+        except (UnexpectedExit, Libssh2UnexpectedExit) as unexpected_exit:
+            if "Unable to find compaction strategy" in str(unexpected_exit):
+                err_msg = "for this nemesis to work, you need ICS supported scylla version."
+                raise UnsupportedNemesis(err_msg) from unexpected_exit
+            raise unexpected_exit
+
+        with self.action_log_scope("Waiting for schema agreement"):
+            self.cluster.wait_for_schema_agreement()
+
+    def disrupt_toggle_table_ics(self):
+        self.toggle_table_ics()
+
+    def disrupt_toggle_table_gc_mode(self):
+        self.toggle_table_gc_mode()
+
+    def disrupt_abort_repair(self):
+        """Start repair target_node in background, then try to abort the repair streaming."""
+        self.log.debug("Start repair target_node in background")
+
+        @raise_event_on_failure
+        def silenced_nodetool_repair_to_fail():
+            try:
+                self.actions_log.info(f"Starting nodetool repair on {self.target_node.name} expected to be aborted")
+                self.target_node.run_nodetool(
+                    "repair",
+                    verbose=True,
+                    warning_event_on_exception=(UnexpectedExit, Libssh2UnexpectedExit),
+                    error_message="Repair failed as expected. ",
+                    publish_event=False,
+                    long_running=True,
+                    retry=0,
+                )
+            except UnexpectedExit, Libssh2UnexpectedExit:
+                self.actions_log.info("Repair failed as expected")
+            except Exception:
+                self.log.error("Repair failed due to the unknown error")
+                raise
+
+        def repair_streaming_exists():
+            path = "/storage_service/active_repair/"
+            active_repair_cmd = build_node_api_command(path_url=path)
+            result = self.target_node.remoter.run(active_repair_cmd)
+            active_repairs = re.match(r".*\[(\d)+\].*", result.stdout)
+            if active_repairs:
+                self.log.debug("Found '%s' active repairs", active_repairs.group(1))
+                return True
+            return False
+
+        # Auto-repair sessions would false-positive the active-repair poll below and get aborted
+        # by force_terminate_repair instead of the nemesis repair (SCT-905)
+        with temporarily_disable_auto_repair(self.target_node):
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="NodeToolRepairThread") as thread_pool:
+                thread = thread_pool.submit(silenced_nodetool_repair_to_fail)
+                wait.wait_for(
+                    func=repair_streaming_exists, timeout=300, step=1, throw_exc=True, text="Wait for repair starts"
+                )
+
+                self.log.debug("Abort repair streaming by storage_service/force_terminate_repair API")
+
+                with (
+                    DbEventsFilter(
+                        db_event=DatabaseLogEvent.DATABASE_ERROR,
+                        line="repair's stream failed: streaming::stream_exception",
+                        node=self.target_node,
+                    ),
+                    DbEventsFilter(
+                        db_event=DatabaseLogEvent.RUNTIME_ERROR,
+                        line="Can not find stream_manager",
+                        node=self.target_node,
+                    ),
+                    DbEventsFilter(db_event=DatabaseLogEvent.RUNTIME_ERROR, line="is aborted", node=self.target_node),
+                    DbEventsFilter(
+                        db_event=DatabaseLogEvent.RUNTIME_ERROR, line="Failed to repair", node=self.target_node
+                    ),
+                ):
+                    with (
+                        DbNodeLogger(self.cluster.nodes, "abort repair streaming", target_node=self.target_node),
+                        self.action_log_scope(f"Abort repair streaming on {self.target_node.name} node"),
+                    ):
+                        # force_terminate_repair only aborts running repair tasks
+                        # it is possible that it will be called just after a task has ended and just before the next task starts
+                        zero_jobs_log = self.target_node.follow_system_log(
+                            [r"repair - Started to abort repair jobs=\{\}, nr_jobs=0"]
+                        )
+
+                        self.target_node.remoter.run(
+                            "curl -X POST --header 'Content-Type: application/json' --header 'Accept: application/json'"
+                            " http://127.0.0.1:10000/storage_service/force_terminate_repair"
+                        )
+
+                    try:
+                        thread.result(timeout=120)
+                    except TimeoutError:
+                        if list(zero_jobs_log):
+                            raise UnsupportedNemesis("No repair jobs running when terminate was called")
+                        else:
+                            raise
+                    time.sleep(10)  # to make sure all failed logs/events, are ignored correctly
+
+            self.log.debug("Execute a complete repair for target node")
+            self.run_repair()
+
+    def disrupt_validate_hh_short_downtime(self):
+        """
+        Validates that hinted handoff mechanism works: there were no drops and errors
+        during short stop of one of the nodes in cluster
+        """
+        # NOTE: enable back when 'https://github.com/scylladb/scylladb/issues/8136' issue is fixed
+        if SkipPerIssues("https://github.com/scylladb/scylladb/issues/8136", params=self.tester.params):
+            raise UnsupportedNemesis("https://github.com/scylladb/scylladb/issues/8136")
+
+        if self.cluster.params.get("hinted_handoff") == "disabled":
+            raise UnsupportedNemesis("For this nemesis to work, `hinted_handoff` needs to be set to `enabled`")
+
+        start_time = time.time()
+        self.actions_log.info(f"Stopping Scylla on {self.target_node.name}")
+        self.target_node.stop_scylla()
+        time.sleep(10)
+        self.actions_log.info(f"Starting Scylla on {self.target_node.name}")
+        self.target_node.start_scylla()
+
+        # Wait until all other nodes see the target node as UN
+        # Only then we can expect that hint sending started on all nodes
+        def target_node_reported_un_by_others():
+            for node in self.cluster.data_nodes:
+                if node is not self.target_node:
+                    self.cluster.check_nodes_up_and_normal(nodes=[self.target_node], verification_node=node)
+            return True
+
+        self.actions_log.info("Wait until all other nodes see the target node as UN")
+        wait.wait_for(
+            func=target_node_reported_un_by_others,
+            timeout=300,
+            step=5,
+            throw_exc=True,
+            text="Wait for target_node to be seen as UN by others",
+        )
+        self.actions_log.info("All other nodes see the target node as UN")
+        # The check reads a [1m] rate. Wait one full window, so that the hints sent after UN are in it.
+        time.sleep(60)
+        # wait_for retries every error for 600 s. Outside of it, an empty Prometheus answer fails in about 45 s.
+        if self.tester.hints_sending_in_progress():
+            try:
+                wait.wait_for(
+                    func=lambda: not self.tester.hints_sending_in_progress(),
+                    timeout=600,
+                    step=30,
+                    text="Wait for hints sending to finish",
+                    throw_exc=True,
+                )
+            except WaitForTimeoutError as exc:
+                raise AssertionError("Hints are sent too slow") from exc
+        self.tester.verify_no_drops_and_errors(starting_from=start_time)
+
+    def _validate_snapshot(self, nodetool_cmd: str, snapshot_content: namedtuple):
+        """
+        The snapshot may be taken for a few options:
+        - for all keyspaces (with all their tables) - nodetool snapshot cmd without parameters:
+            nodetool snapshot
+        - for one keyspace (with all its tables) - nodetool snapshot cmd with "-ks" parameter:
+            nodetool snapshot -ks system
+        - for a few keyspaces (with all their tables) - nodetool snapshot cmd with "-ks" parameter:
+            nodetool snapshot -ks system, system_schema
+        - for one keyspace and few tables - nodetool snapshot cmd with "-cf" parameter like:
+            nodetool snapshot test -cf cf1,cf2. In this case the snapshot will be taken for table and its MVs in all versions before
+            2025.1.0. Beginning from 2025.1.0 the snapshot will be taken for base table only (ignore views)
+            according to https://github.com/scylladb/scylladb/pull/21433/commits/9645a0414dbf4f41e0ce612b485b09c16a408f42
+
+        By parsing of nodetool_cmd is recognized with type of snapshot was created.
+        This function check if all expected keyspace/tables are in the snapshot
+        """
+        snapshot_params = nodetool_cmd.split()
+
+        def get_ks_cf():
+            """Return the "ks.table" names expected in a '-kc' or full snapshot.
+
+            Called only for those, since a '-cf' snapshot takes its tables from the command.
+            """
+            ks_cf = self.cluster.get_any_ks_cf_list(db_node=self.target_node, filter_empty_tables=False)
+            # remove quotes from keyspace or column family, since output of `nodetool listsnapshots` isn't returning them quoted
+            ks_cf = [k_c.replace('"', "") for k_c in ks_cf]
+            # scylla doesn't snapshot virtual tables (scylladb/scylladb@24589cf00cf8), and they have no data folder
+            tables_with_folder = self.target_node.get_tables_with_sstable_folder()
+            return [k_c for k_c in ks_cf if k_c in tables_with_folder]
+
+        keyspace_table = []
+        if len(snapshot_params) > 1:
+            if snapshot_params[1] == "-kc":
+                # Example: snapshot -kc cqlstress_lwt_example
+                ks_cf = get_ks_cf()
+                for ks in snapshot_params[2].split(","):
+                    keyspace_table.extend([k_c.split(".") for k_c in ks_cf if k_c.startswith(f"{ks}.")])
+            else:
+                # Example: snapshot cqlstress_lwt_example -cf blogposts_update_one_column_lwt_indicator_expect,blogposts
+                keyspace = snapshot_params[1]
+                keyspace_table.extend([[keyspace, cf] for cf in snapshot_params[3].split(",")])
+        else:
+            # Example: snapshot
+            keyspace_table.extend([k_c.split(".") for k_c in get_ks_cf()])
+
+        if ComparableScyllaVersion(self.target_node.scylla_version) >= "2026.2.0":
+            # Since https://github.com/scylladb/scylladb/commit/39baa1870e2cd84304ec453a12955fdb0a0abc61
+            # (first released in 2026.2.0), `nodetool listsnapshots` reports a secondary index's
+            # backing view under its logical index name instead of the view's physical name
+            # (which carries a "_index" suffix, e.g. "users_address_ind_index" -> "users_address_ind").
+            with self.cluster.cql_connection_patient(self.cluster.nodes[0]) as session:
+                index_backing_views = {
+                    (row.keyspace_name, f"{row.index_name}_index")
+                    for row in session.execute("SELECT keyspace_name, index_name FROM system_schema.indexes")
+                }
+            keyspace_table = [
+                [ks, cf[: -len("_index")]] if (ks, cf) in index_backing_views else [ks, cf] for ks, cf in keyspace_table
+            ]
+
+        snapshot_content_list = [[elem.keyspace_name, elem.table_name] for elem in snapshot_content]
+        if sorted(keyspace_table) != sorted(snapshot_content_list):
+            raise AssertionError(
+                f"Snapshot content not as expected. \n"
+                f"Expected content: {sorted(keyspace_table)} \n "
+                f"Actual snapshot content: {sorted(snapshot_content_list)}"
+            )
+
+    def disrupt_snapshot_operations(self):
+        """
+        Extend this nemesis to run 'nodetool snapshot' more options including multiple tables.
+        Random choose between:
+        - create snapshot of all keyspaces
+        - create snapshot of one keyspace
+        - create snapshot of few keyspaces
+        - create snapshot of few tables, including MVs
+        """
+
+        def _full_snapshot():
+            self.log.info("Take all keyspaces snapshot")
+            return "snapshot"
+
+        def _ks_snapshot(one_ks):
+            self.log.info(f"Take {'one keyspace' if one_ks else 'few keyspaces'} snapshot")
+            # Prefer to take snapshot of test keyspace. Try to find it
+            ks_cf = self.cluster.get_non_system_ks_cf_list(db_node=self.target_node)
+            if not ks_cf:
+                # If test table wasn't found - take system keyspace snapshot
+                ks_cf = self.cluster.get_any_ks_cf_list(db_node=self.target_node)
+
+            if one_ks:
+                keyspace_table = random.choice(ks_cf)
+                keyspace, _ = keyspace_table.split(".")
+            else:
+                keyspaces = {ks.split(".")[0] for ks in ks_cf}
+                if len(keyspaces) == 1:
+                    ks_cf = self.cluster.get_any_ks_cf_list(db_node=self.target_node)
+                    keyspaces = {ks.split(".")[0] for ks in ks_cf}
+                keyspace = ",".join(random.sample(sorted(keyspaces), k=min(len(keyspaces), MAX_NAMES_IN_CMD)))
+
+            if not keyspace:
+                # it's unexpected situation. We have system keyspaces, so the keyspace(s) should be found always.
+                # If not - raise exception to investigate the issue
+                raise Exception(f"Something wrong happened, not empty keyspace(s) was notfound in the list:\n{ks_cf}")
+
+            return f"snapshot -kc {keyspace}"
+
+        def _few_tables():
+            def get_ks_with_few_tables(keyspace_table):
+                ks_occurrences = Counter([ks.split(".")[0] for ks in keyspace_table])
+                repeated_ks = [ks for ks, count in ks_occurrences.items() if count > 1]
+                return repeated_ks
+
+            self.log.info("Take few tables snapshot")
+            # Prefer to take snapshot of test table. Try to find it
+            ks_cf = self.cluster.get_non_system_ks_cf_list(db_node=self.target_node, filter_out_mv=True)
+
+            if not ks_cf or len(ks_cf) == 1:
+                # If test table wasn't found - take system table snapshot
+                ks_cf = self.cluster.get_any_ks_cf_list(db_node=self.target_node, filter_out_mv=True)
+
+            ks_with_few_tables = get_ks_with_few_tables(ks_cf)
+            if not ks_with_few_tables:
+                # If non-system keyspace with few tables wasn't found - take system table snapshot
+                ks_cf = self.cluster.get_any_ks_cf_list(db_node=self.target_node, filter_out_mv=True)
+                ks_with_few_tables = get_ks_with_few_tables(ks_cf)
+
+            if not ks_with_few_tables:
+                self.log.warning("Keyspace with few tables has not been found")
+                return _full_snapshot()
+
+            selected_keyspace = random.choice(ks_with_few_tables)
+            ks_tables = [k_c.split(".")[1] for k_c in ks_cf if k_c.startswith(f"{selected_keyspace}.")]
+            tables = ",".join(random.sample(ks_tables, k=min(len(ks_tables), MAX_NAMES_IN_CMD)))
+
+            if not tables:
+                # it's unexpected situation. We have system keyspaces with few tables, so the keyspaces should be found.
+                # If not - raise exception to investigate the issue
+                raise Exception(
+                    f'Something wrong happened, tables for "{selected_keyspace}" keyspace were not'
+                    f"found in the list:\n{ks_cf}"
+                )
+
+            return f"snapshot {selected_keyspace} -cf {tables}"
+
+        functions_map = [(_few_tables,), (_full_snapshot,), (_ks_snapshot, True), (_ks_snapshot, False)]
+        snapshot_option = random.choice(functions_map)
+
+        try:
+            nodetool_cmd = snapshot_option[0]() if len(snapshot_option) == 1 else snapshot_option[0](snapshot_option[1])
+            if not nodetool_cmd:
+                raise ValueError("Failed to get nodetool command.")
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"Failed to get nodetool command. Error: {exc}") from exc
+
+        self.log.debug(f"Take snapshot with command: {nodetool_cmd}")
+        with self.action_log_scope(f"Take snapshot on {self.target_node.name} with '{nodetool_cmd}' command"):
+            result = self.target_node.run_nodetool(nodetool_cmd)
+        self.log.debug(result)
+        if "snapshot name" not in result.stdout:
+            raise Exception(f"Snapshot name wasn't found in {nodetool_cmd} output:\n{result.stdout}")
+
+        snapshot_name = re.findall(r"(\d+)", result.stdout.split("snapshot name")[1])[0]
+        result = self.target_node.run_nodetool("listsnapshots")
+        self.log.debug(result)
+        if snapshot_name in result.stdout:
+            self.log.info("Snapshot %s created" % snapshot_name)
+            snapshots_content = parse_nodetool_listsnapshots(listsnapshots_output=result.stdout)
+            snapshot_content = snapshots_content.get(snapshot_name)
+            self._validate_snapshot(nodetool_cmd=nodetool_cmd, snapshot_content=snapshot_content)
+            self.log.info("Snapshot %s validated successfully" % snapshot_name)
+        else:
+            raise Exception(f"Snapshot {snapshot_name} wasn't found in: \n{result.stdout}")
+
+        with self.action_log_scope(f"Clear {snapshot_name} snapshot on {self.target_node.name} node"):
+            clear_snapshots([self.target_node], snapshot_name)
+
+    def disrupt_show_toppartitions(self):
+        ks_cf_list = self.cluster.get_any_ks_cf_list(self.target_node)
+        if not ks_cf_list:
+            raise UnsupportedNemesis("User-defined Keyspace and ColumnFamily are not found.")
+
+        top_partition_api_cmds = [OldApiTopPartitionCmd, NewApiTopPartitionCmd]
+        for top_partition_api_cmd in top_partition_api_cmds:
+            top_partition_api = top_partition_api_cmd(ks_cf_list)
+            # workaround for issue #4519
+            self.target_node.run_nodetool("cfstats")
+            top_partition_api.generate_cmd_arg_values()
+            result = self.target_node.run_nodetool(sub_cmd="toppartitions", args=top_partition_api.get_cmd_args())
+            top_partition_api.verify_output(result.stdout)
+
+    def _remove_node_add_node(self, verification_node, node_to_remove, remove_node_host_id=None):
+        # node_to_remove must be different than node
+        # node_to_remove is single/last seed in cluster, before
+        # it will be terminated, choose new seed node
+        num_of_seed_nodes = len(self.cluster.seed_nodes)
+        if node_to_remove.is_seed and num_of_seed_nodes < 2:
+            new_seed_node = self.random.choice([n for n in self.cluster.nodes if n is not node_to_remove])
+            new_seed_node.set_seed_flag(True)
+            self.cluster.update_seed_provider()
+
+        # get node's host_id
+        if not remove_node_host_id:
+            removed_node_status = self.cluster.get_node_status_dictionary(
+                ip_address=node_to_remove.ip_address, verification_node=verification_node
+            )
+            assert removed_node_status is not None, "failed to get host_id using nodetool status"
+            host_id = removed_node_status["host_id"]
+        else:
+            host_id = remove_node_host_id
+
+        with suppress_expected_unavailability_errors():
+            self.actions_log.info(f"Stop {node_to_remove.name} node and make sure is DN")
+            node_to_remove.stop_scylla_server(verify_up=False, verify_down=True)
+            self._terminate_cluster_node(node_to_remove)
+
+        wait_for(
+            node_operations.is_node_seen_as_down,
+            step=5,
+            timeout=600,
+            throw_exc=True,
+            down_node=node_to_remove,
+            verification_node=verification_node,
+            text=f"Wait other nodes see {node_to_remove.name} as DOWN...",
+        )
+
+        @decorate_with_context(ignore_raft_topology_cmd_failing)
+        @retrying(n=3, sleep_time=5, message="Removing node from cluster...")
+        def remove_node():
+            removenode_reject_msg = r"Rejected removenode operation.*the node being removed is alive"
+            with self.node_allocator.run_nemesis(nemesis_label="RemoveNodeAddNode") as rnd_node:
+                self.log.info(
+                    f"Running removenode command on {rnd_node.ip_address}, Removing node with the following host_id: {host_id}"
+                )
+                with adaptive_timeout(Operations.REMOVE_NODE, rnd_node, timeout=HOUR_IN_SEC * 48):
+                    res = rnd_node.run_nodetool(
+                        f"removenode {host_id}", ignore_status=True, verbose=True, long_running=True, retry=0
+                    )
+                if res.failed and re.match(removenode_reject_msg, res.stdout + res.stderr):
+                    raise Exception(f"Removenode was rejected {res.stdout}\n{res.stderr}")
+
+            return res.exit_status
+
+        with self.action_log_scope(f"Remove {node_to_remove.name} node"):
+            exit_status = remove_node()
+        # if remove node command failed by any reason,
+        # we will remove the terminated node from
+        # dead_nodes_list, so the health validator terminate the job
+        if exit_status != 0:
+            self.log.error(f"nodetool removenode command exited with status {exit_status}")
+            # check difference between group0 and token ring,
+            garbage_host_ids = verification_node.raft.get_diff_group0_token_ring_members()
+            self.log.debug("Difference between token ring and group0 is %s", garbage_host_ids)
+            if garbage_host_ids:
+                # if difference found, clean garbage and continue
+                verification_node.raft.clean_group0_garbage()
+            else:
+                # group0 and token ring are consistent. Removenode failed by meanigfull reason.
+                # remove node from dead_nodes list to raise critical issue by HealthValidator
+                self.log.debug(
+                    f"Remove failed node {node_to_remove} from dead node list {self.cluster.dead_nodes_list}"
+                )
+                node = next(
+                    (n for n in self.cluster.dead_nodes_list if n.ip_address == node_to_remove.ip_address), None
+                )
+                if node:
+                    self.cluster.dead_nodes_list.remove(node)
+                else:
+                    self.log.debug(f"Node {node.name} with ip {node.ip_address} was not found in dead_nodes_list")
+
+        # verify node is removed by nodetool status
+        removed_node_status = self.cluster.get_node_status_dictionary(
+            ip_address=node_to_remove.ip_address, verification_node=verification_node
+        )
+        assert removed_node_status is None, f"Node was not removed properly (Node status:{removed_node_status})"
+
+        # full cluster repair
+        # Repairing will result in a best effort repair due to the terminated node,
+        # and as a result requires ignoring repair errors.
+        # Even if repair fails, we must still add a replacement node so the
+        # cluster is left with the original number of nodes.
+        try:
+            with DbEventsFilter(db_event=DatabaseLogEvent.RUNTIME_ERROR, line="failed to repair"):
+                self.run_repair(ignore_down_hosts=True)
+        except Exception as exc:  # noqa: BLE001
+            InfoEvent(
+                message=f"Repair failed after removing node {node_to_remove.name}: {exc}",
+                severity=Severity.ERROR,
+            ).publish()
+
+        # add new node with same type (data node / zero token node)
+        new_node_args = {"count": 1, "rack": self.target_node.rack}
+        if self.target_node._is_zero_token_node:
+            new_node_args.update({"is_zero_node": True})
+        new_node = self._add_and_init_new_cluster_nodes(**new_node_args)[0]
+        # in case the removed node was not last seed.
+        if node_to_remove.is_seed and num_of_seed_nodes > 1:
+            new_node.set_seed_flag(True)
+            self.cluster.update_seed_provider()
+        # after add_node, the left nodes have data that isn't part of their tokens anymore.
+        # In order to eliminate cases that we miss a "data loss" bug because of it, we cleanup this data.
+        # This fix important when just user profile is run in the test and "keyspace1" doesn't exist.
+        self.nodetool_cleanup_on_all_nodes_parallel()
+
+    @decorate_with_context(
+        [
+            suppress_expected_unavailability_errors,
+        ]
+    )
+    @decorate_with_context_if_issues_open(
+        ignore_ipv6_failure_to_assign, issue_refs=["https://github.com/scylladb/scylladb/issues/20387"]
+    )
+    def reboot_node(self, target_node, hard=True, verify_ssh=True):
+        with self.action_log_scope(f"Reboot {target_node.name} node. hard: {hard}"):
+            target_node.reboot(hard=hard, verify_ssh=verify_ssh)
+        if self.tester.params.get("print_kernel_callstack"):
+            save_kallsyms_map(node=target_node)
+
+    def _call_disrupt_func_after_expression_logged(
+        self,
+        log_follower: Iterable[str],
+        disrupt_func: Callable,
+        disrupt_func_kwargs: dict = None,
+        sleep: int = 1,
+        delay: int = 10,
+        timeout: int = 600,
+    ):
+        """
+        This method watches the target node logs for an expression
+        with a <sleep> time step. Once the expression is found it
+        will call the callable <disrupt_func> with <disrupt_func_kwargs> keyword
+        arguments after a <delay>.
+        """
+        start_time = time.time()
+
+        with (
+            DbEventsFilter(
+                db_event=DatabaseLogEvent.RUNTIME_ERROR,
+                line="This node was decommissioned and will not rejoin",
+                node=self.target_node,
+            ),
+            DbEventsFilter(
+                db_event=DatabaseLogEvent.RUNTIME_ERROR, line="Fail to send STREAM_MUTATION_DONE", node=self.target_node
+            ),
+            DbEventsFilter(
+                db_event=DatabaseLogEvent.DATABASE_ERROR, line="streaming::stream_exception", node=self.target_node
+            ),
+            DbEventsFilter(
+                db_event=DatabaseLogEvent.RUNTIME_ERROR, line="got error in row level repair", node=self.target_node
+            ),
+        ):
+            while time.time() - start_time < timeout:
+                if list(log_follower):
+                    time.sleep(delay)
+                    disrupt_func(**disrupt_func_kwargs)
+                    break
+                time.sleep(sleep)
+
+    def start_and_interrupt_decommission_streaming(self):
+        """
+        1. Start to decommission the target node using <nodetool decommission>.
+        2. Stop the decommission with a hard reboot once unbootstrapping starts.
+        3. Verify that the node was not decommissioned completely or add
+        a new node in its place in case it was.
+        4. Trigger a rebuild on the decommissioned node.
+        """
+
+        def decommission_post_action():
+            """
+            Verify that the decommission ocurred, was interrupted and
+            is still in the cluster ip list. If that is not the case,
+            add a new node to the cluster (to keep the desired number
+            of nodes) and raise a DecommissionNotStopped exception.
+            """
+            target_is_seed = self.target_node.is_seed
+            try:
+                self.cluster.verify_decommission(self.target_node)
+            except NodeStayInClusterAfterDecommission:
+                self.log.debug("The decommission of target node is successfully interrupted")
+                return None
+            except NodeCleanedAfterDecommissionAborted:
+                self.log.debug("Decommission aborted, Group0 was cleaned successfully. New node will be added")
+            except Group0MembersNotConsistentWithTokenRingMembersException as exc:
+                self.log.error("Cluster state could be not predictable due to ghost members in raft group0: %s", exc)
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self.log.error("Unexpected exception raised in checking decommission status: %s", exc)
+
+            self.log.info("Decommission might complete before stopping it. Re-add a new node")
+            self.actions_log.info("Add new node start")
+            new_node = self._add_and_init_new_cluster_nodes(count=1, rack=self.target_node.rack)[0]
+            self.actions_log.info(f"Add new node finished: {new_node.name}")
+            if new_node.is_seed != target_is_seed:
+                new_node.set_seed_flag(target_is_seed)
+                self.cluster.update_seed_provider()
+            return new_node
+
+        terminate_pattern = self.target_node.raft.get_random_log_message(
+            operation=TopologyOperations.DECOMMISSION, seed=self.nemesis_seed
+        )
+        self.log.debug("Reboot node after log message: '%s'", terminate_pattern.log_message)
+
+        nodetool_decommission_timeout = terminate_pattern.timeout + 600
+
+        log_follower = self.target_node.follow_system_log(patterns=[terminate_pattern.log_message])
+
+        trigger = partial(
+            self.target_node.run_nodetool,
+            sub_cmd="decommission",
+            timeout=nodetool_decommission_timeout,
+            warning_event_on_exception=(Exception,),
+            long_running=True,
+            retry=0,
+        )
+
+        watcher = partial(
+            self._call_disrupt_func_after_expression_logged,
+            log_follower=log_follower,
+            disrupt_func=self.reboot_node,
+            disrupt_func_kwargs={"target_node": self.target_node, "hard": True, "verify_ssh": True},
+            delay=0,
+        )
+        full_operations_timeout = nodetool_decommission_timeout + 3600
+        with contextlib.ExitStack() as stack:
+            for expected_start_failed_context in self.target_node.raft.get_severity_change_filters_scylla_start_failed(
+                terminate_pattern.timeout
+            ):
+                stack.enter_context(expected_start_failed_context)
+            with (
+                suppress_expected_unavailability_errors(),
+                self.node_allocator.run_nemesis(nemesis_label="DecommissionStreamingErr") as verification_node,
+                FailedDecommissionOperationMonitoring(
+                    target_node=self.target_node, verification_node=verification_node, timeout=full_operations_timeout
+                ),
+                self.action_log_scope(f"Reboot {self.target_node.name} node during decommission streaming"),
+            ):
+                ParallelObject(objects=[trigger, watcher], timeout=full_operations_timeout).call_objects()
+            target_node = decommission_post_action() or self.target_node
+            target_node.wait_node_fully_start()
+            self.rebuild_or_repair(target_node, "After decomission streaming")
+
+    def start_and_interrupt_repair_streaming(self):
+        """
+        1. Destroy some data on the target node and restart it.
+        2. Start a repair on the target node using <nodetool repair>.
+        3. Stop it with a hard reboot once the repair starts.
+        4. Trigger a rebuild on the target node after the reboot.
+        """
+        # Skip sstables with tombstones: deleting them could resurrect shadowed data, and the
+        # following repair would then propagate the resurrected data to the other replicas.
+        destroy_data_and_restart_scylla(self, skip_sstables_with_tombstones=True)
+        # Auto-repair session log lines would match the "Repair 1 out of" watcher below and
+        # reboot the node before the nemesis repair even starts (SCT-905)
+        with temporarily_disable_auto_repair(self.target_node):
+            trigger = partial(
+                self.target_node.run_nodetool,
+                sub_cmd="repair",
+                warning_event_on_exception=(Exception,),
+                long_running=True,
+                retry=0,
+                timeout=600,
+            )
+            log_follower = self.target_node.follow_system_log(patterns=["Repair 1 out of"])
+            timeout = 1200
+            if self.cluster.params.get("cluster_backend") == "azure":
+                timeout += 1200  # Azure reboot can take up to 20min to initiate
+            watcher = partial(
+                self._call_disrupt_func_after_expression_logged,
+                log_follower=log_follower,
+                disrupt_func=self.reboot_node,
+                disrupt_func_kwargs={"target_node": self.target_node, "hard": True, "verify_ssh": True},
+                delay=1,
+            )
+            with self.action_log_scope(f"Repair data after destroy on {self.target_node.name} node"):
+                ParallelObject(objects=[trigger, watcher], timeout=timeout).call_objects()
+
+            self.target_node.wait_node_fully_start()
+
+            self.rebuild_or_repair(
+                self.target_node, reason="After destroy", incremental_mode=RepairIncrementalMode.FULL
+            )
+
+    def start_and_interrupt_rebuild_streaming(self):
+        """
+        1. Destroy some data on the target node and restart it.
+        2. Start a rebuild on the target node using <nodetool rebuild>.
+        3. Stop it with a hard reboot once the rebuild starts.
+        4. Trigger another rebuild after the hard reboot on the target node.
+        """
+        destroy_data_and_restart_scylla(self)
+
+        timeout = 1800
+        if self.cluster.params.get("cluster_backend") == "azure":
+            timeout += 1200  # Azure reboot can take up to 20min to initiate
+
+        trigger = partial(
+            self.target_node.run_nodetool,
+            sub_cmd="rebuild",
+            warning_event_on_exception=(Exception,),
+            long_running=True,
+            retry=0,
+            timeout=timeout // 2,
+        )
+        log_follower = self.target_node.follow_system_log(patterns=["rebuild from dc:"])
+
+        watcher = partial(
+            self._call_disrupt_func_after_expression_logged,
+            log_follower=log_follower,
+            disrupt_func=self.reboot_node,
+            disrupt_func_kwargs={"target_node": self.target_node, "hard": True, "verify_ssh": True},
+            timeout=timeout,
+            delay=1,
+        )
+        with self.action_log_scope(f"Rebuild data after destroy on {self.target_node.name} node"):
+            ParallelObject(objects=[trigger, watcher], timeout=timeout + 60).call_objects()
+        self.target_node.wait_node_fully_start(timeout=300)
+        with adaptive_timeout(Operations.REBUILD, self.target_node, timeout=HOUR_IN_SEC * 48):
+            with self.action_log_scope(f"Rebuild data after destroy on {self.target_node.name} node"):
+                self.target_node.run_nodetool("rebuild", long_running=True, retry=0)
+
+    def disrupt_decommission_streaming_err(self):
+        """
+        Stop decommission in middle to trigger some streaming fails, then rebuild the data on the node.
+        If the node is decommissioned unexpectedly, need to re-add a new node to cluster.
+        """
+        with suppress_expected_unavailability_errors():
+            self.start_and_interrupt_decommission_streaming()
+
+    def disrupt_rebuild_streaming_err(self):
+        """Stop rebuild in middle to trigger some streaming fails, then rebuild the data on the node."""
+        if is_tablets_feature_enabled(self.target_node):
+            raise UnsupportedNemesis(
+                "Rebuild is not supported with tablets. Skipping nemesis (scylladb/scylladb#17575)"
+            )
+
+        with suppress_expected_unavailability_errors():
+            self.start_and_interrupt_rebuild_streaming()
+
+    def disrupt_repair_streaming_err(self):
+        """
+        Stop repair in middle to trigger some streaming fails, then rebuild the data on the node.
+        Repair call before streaming is needed to avoid c-s data validation error.
+        Ref: https://github.com/scylladb/scylladb/issues/21428
+        """
+        self.log.debug("Cluster repair starts")
+        self.run_repair()
+        with suppress_expected_unavailability_errors():
+            self.start_and_interrupt_repair_streaming()
+
+    def _corrupt_data_file(self):
+        """Randomly corrupt data file by dd"""
+        ks_cfs = self.cluster.get_non_system_ks_cf_list(db_node=self.target_node)
+        if not ks_cfs:
+            raise UnsupportedNemesis("Non-system keyspace and table are not found. Nemesis can't be run")
+
+        # Corrupt data file
+        data_file_pattern = self._choose_file_for_destroy(ks_cfs)
+        res = self.target_node.remoter.run(f"sudo find {data_file_pattern}-Data.db")
+        for sstable_file in res.stdout.split():
+            self.target_node.remoter.run(f"sudo dd if=/dev/urandom of={sstable_file} count=1024")
+            self.log.debug(f"File {sstable_file} was corrupted by dd")
+
+    def disrupt_corrupt_then_scrub(self):
+        """
+        Try to rebuild the sstables of all test keyspaces by scrub, the corrupted partitions
+        will be skipped.
+        """
+        self.log.debug("Rebuild sstables by scrub with `--skip-corrupted`, corrupted partitions will be skipped.")
+        test_keyspaces = self.cluster.get_test_keyspaces()
+        with (
+            ignore_scrub_invalid_errors(),
+            adaptive_timeout(Operations.SCRUB, self.target_node, timeout=HOUR_IN_SEC * 48),
+        ):
+            for ks in test_keyspaces:
+                with self.action_log_scope(f"Scrub {ks} keyspace on {self.target_node.name} node"):
+                    self.target_node.run_nodetool("scrub", args=f"--skip-corrupted {ks}")
+
+        for ks in test_keyspaces:
+            with self.action_log_scope(f"Clear {ks} pre-scrub snapshots on {self.target_node.name} node"):
+                clear_snapshots([self.target_node], "pre-scrub-", ks)
+
+    @latency_calculator_decorator(legend="Adding new nodes")
+    def add_new_nodes(self, count, rack=None, instance_type: str = None) -> list[BaseNode]:
+        nodes = self._add_and_init_new_cluster_nodes(count, rack=rack, instance_type=instance_type)
+        self.actions_log.info(f"New nodes added: {', '.join(node.name for node in nodes)}")
+        wait_tablets_balanced(self.cluster.data_nodes[0])
+        return nodes
+
+    @latency_calculator_decorator(legend="Decommission nodes: remove nodes from cluster")
+    def decommission_nodes(self, nodes):
+        def _decommission(node):
+            with self.action_log_scope(f"Decommission {node.name} node"):
+                self.cluster.decommission(node)
+
+        num_workers = None if (self.cluster.parallel_node_operations and nodes[0].raft.is_enabled) else 1
+        parallel_obj = ParallelObject(objects=nodes, timeout=MAX_TIME_WAIT_FOR_DECOMMISSION, num_workers=num_workers)
+        InfoEvent(f"StartEvent - ShrinkCluster started decommissioning {len(nodes)} nodes").publish()
+        parallel_obj.run(_decommission, ignore_exceptions=False, unpack_objects=True)
+        self.monitoring_set.reconfigure_scylla_monitoring()
+        InfoEvent(f"FinishEvent - ShrinkCluster has done decommissioning {len(nodes)} nodes").publish()
+
+    def disrupt_hot_reloading_internode_certificate(self):
+        """
+        https://github.com/scylladb/scylla/issues/6067
+        Scylla has the ability to hot reload SSL certificates.
+        This test will create and reload new certificates for the inter node communication.
+        """
+        if not self.cluster.params.get("server_encrypt"):
+            raise UnsupportedNemesis("Server Encryption is not enabled, hence skipping")
+
+        @timeout_decor(timeout=600, allowed_exceptions=(LogContentNotFound,))
+        def check_ssl_reload_log(node_system_log):
+            if not list(node_system_log):
+                raise LogContentNotFound("Reload SSL message not found in node log")
+            return True
+
+        ssl_files_location = json.loads(self.target_node.get_scylla_config_param("server_encryption_options"))[
+            "certificate"
+        ]
+        in_place_crt = self.target_node.remoter.run(f"cat {ssl_files_location}", ignore_status=True).stdout
+        node_system_logs = {}
+
+        if SkipPerIssues("https://github.com/scylladb/scylladb/issues/7909", params=self.tester.params):
+            # TBD: To be removed after https://github.com/scylladb/scylla/issues/7909#issuecomment-758062545 is resolved
+            context_manager = DbEventsFilter(
+                db_event=DatabaseLogEvent.DATABASE_ERROR, line="error GnuTLS:-34, Base64 decoding error"
+            )
+        else:
+            context_manager = contextlib.nullcontext()
+
+        # Build a regex pattern that handles multiple Scylla log formats across versions.
+        # Scylla may log the reloaded cert path in different ways:
+        #   - messaging_service - Reloaded {"/etc/scylla/ssl_conf/db.crt"}     (quoted, single file)
+        #   - messaging_service - Reloaded {/etc/scylla/ssl_conf/db.crt}       (unquoted)
+        #   - messaging_service - Reloaded {"/path/db.crt", "/path/db.key"}    (multiple files)
+        # Use re.escape on the path and match it anywhere after "Reloaded".
+        escaped_cert_path = re.escape(ssl_files_location)
+        ssl_reload_pattern = re.compile(rf"messaging_service - Reloaded.*{escaped_cert_path}", re.IGNORECASE)
+
+        with context_manager:
+            for node in self.cluster.nodes:
+                node_system_logs[node] = node.follow_system_log(patterns=[ssl_reload_pattern])
+                update_certificate(node)
+                node.remoter.send_files(src=str(node.ssl_conf_dir / TLSAssets.DB_CERT), dst="/tmp")
+                self.actions_log.info(f"Update certificate file on {node.name} node")
+                node.remoter.run(f"sudo cp -f /tmp/{TLSAssets.DB_CERT} {ssl_files_location}")
+                new_crt = node.remoter.run(f"cat {ssl_files_location}").stdout
+                if in_place_crt == new_crt:
+                    raise Exception("The CRT file was not replaced")
+
+            for node in self.cluster.nodes:
+                if not check_ssl_reload_log(node_system_logs[node]):
+                    raise Exception("SSL auto Reload did not happen")
+
+    @latency_calculator_decorator
+    def steady_state_latency(self, sleep_time=None):
+        if not sleep_time:
+            sleep_time = self.cluster.params.get("nemesis_interval") * 60
+        InfoEvent(message=f"StartEvent - start a sleep of {sleep_time} as Steady State").publish()
+        time.sleep(sleep_time)
+        InfoEvent(message="FinishEvent - Steady State sleep has been finished").publish()
+
+    def disrupt_run_unique_sequence(self):
+        sleep_time_between_ops = self.cluster.params.get("nemesis_sequence_sleep_between_ops")
+        sleep_time_between_ops = sleep_time_between_ops if sleep_time_between_ops else 8
+        sleep_time_between_ops = sleep_time_between_ops * 60
+        if not self.has_steady_run:
+            self.steady_state_latency()
+            self.has_steady_run = True
+        InfoEvent(message="StartEvent - start a repair by ScyllaManager").publish()
+        if self.cluster.params.get("use_mgmt") or self.cluster.params.get("use_cloud_manager"):
+            self.run_repair_manager()
+            InfoEvent(message="FinishEvent - Manager repair has finished").publish()
+        else:
+            InfoEvent(message="FinishEvent - Manager repair was Skipped").publish()
+        time.sleep(sleep_time_between_ops)
+        InfoEvent(message="Starting grow disruption").publish()
+        grow_cluster(self, rack=None)
+        InfoEvent(message="Finished grow disruption").publish()
+        time.sleep(sleep_time_between_ops)
+        InfoEvent(message="Starting terminate_and_replace disruption").publish()
+        self._terminate_and_replace_node()
+        InfoEvent(message="Finished terminate_and_replace disruption").publish()
+        time.sleep(sleep_time_between_ops)
+        InfoEvent(message="Starting shrink disruption").publish()
+        shrink_cluster(self, rack=None)
+        InfoEvent(message="Finished shrink disruption").publish()
+
+    def _k8s_disrupt_memory_stress(self):
+        """Uses chaos-mesh experiment based on https://github.com/chaos-mesh/memStress"""
+        if not self.target_node.k8s_cluster.chaos_mesh.initialized:
+            raise UnsupportedNemesis("Chaos Mesh is not installed. Set 'k8s_use_chaos_mesh' config option to 'true'")
+        memory_limit = self.target_node.k8s_cluster.scylla_memory_limit
+        # If a container's memory usage increases too quickly the OOM killer is invoked
+        # so reduce ramp to ~2GB/s: time_to_reach = memory (in GB) /2
+        time_to_reach_secs = int(convert_memory_value_from_k8s_to_units(memory_limit) / 2)
+        duration = 100 + time_to_reach_secs
+        self.log.info("Try to allocate 90% available memory")
+        experiment = MemoryStressExperiment(
+            pod=self.target_node, duration=f"{duration}s", workers=1, size="90%", time_to_reach=f"{time_to_reach_secs}s"
+        )
+        with DbNodeLogger(
+            self.cluster.nodes,
+            "start memory stress",
+            target_node=self.target_node,
+            additional_info="allocate 90% of available memory",
+        ):
+            experiment.start()
+        experiment.wait_until_finished()
+
+        self.log.info("Try to allocate 100% total memory")
+        experiment = MemoryStressExperiment(
+            pod=self.target_node,
+            duration=f"{duration}s",
+            workers=1,
+            size="100%",
+            time_to_reach=f"{time_to_reach_secs}s",
+        )
+        with (
+            DbNodeLogger(
+                self.cluster.nodes,
+                "start memory stress",
+                target_node=self.target_node,
+                additional_info="allocate 100% of total memory",
+            ),
+            self.action_log_scope(f"Memory stress by allocating 100% memory on {self.target_node.name}"),
+        ):
+            experiment.start()
+            experiment.wait_until_finished()
+
+    @decorate_with_context(ignore_reactor_stall_errors)
+    def disrupt_memory_stress(self):
+        """
+        Try to run stress-ng to preempt allocated memory of scylla process,
+        we don't monitor swap usage in /proc/$scylla_pid/status, just make sure
+        no coredump, serious db error occur during the heavy load of memory.
+
+        """
+        if self._is_it_on_kubernetes():
+            self._k8s_disrupt_memory_stress()
+            return
+
+        if self.target_node.distro.is_rhel_like:
+            self.target_node.install_epel()
+            self.target_node.remoter.sudo("yum install -y stress-ng")
+        elif self.target_node.distro.is_ubuntu:
+            self.target_node.remoter.sudo("apt-get -y install stress-ng")
+        else:
+            raise UnsupportedNemesis(f"{self.target_node.distro} OS not supported!")
+
+        self.log.info("Try to allocate 90% total memory, the allocated memory will be swaped out")
+        with (
+            DbNodeLogger(
+                self.cluster.nodes,
+                "start memory stress",
+                target_node=self.target_node,
+                additional_info="allocate 90% of total memory",
+            ),
+            self.action_log_scope(f"Memory stress by allocating 90% memory on {self.target_node.name} node"),
+        ):
+            self.target_node.remoter.run(
+                "stress-ng --vm-bytes $(awk '/MemTotal/{printf \"%d\\n\", $2 * 0.9;}' < /proc/meminfo)k --vm-keep -m 1 -t 100"
+            )
+
+    def disrupt_toggle_cdc_feature_properties_on_table(self):
+        """Manipulate cdc feature settings
+
+        Find table with CDC enabled (skip nemesis if not found).
+        Randomly select on CDC parameter.
+        Toggle the selected parameter state (True/False) or select a random value for TTL
+
+        """
+        ks_tables_with_cdc = self.cluster.get_all_tables_with_cdc(self.target_node)
+        self.log.debug(f"Found next tables with enabled cdc feature: {ks_tables_with_cdc}")
+
+        if not ks_tables_with_cdc:
+            raise UnsupportedNemesis("CDC is not enabled on any table. Skipping")
+
+        ks, table = self.random.choice(ks_tables_with_cdc).split(".")
+
+        self.log.debug(f"Get table {ks}.{table} cdc extension state")
+        with self.cluster.cql_connection_patient(node=self.target_node) as session:
+            cdc_settings = cdc.options.get_table_cdc_properties(session, ks, table)
+        self.log.debug(f"table {ks}.{table} cdc extension state: {cdc_settings}")
+
+        self.log.debug("Choose random cdc property to toggle")
+        cdc_property = self.random.choice(cdc.options.get_cdc_settings_names())
+        self.log.debug(f"Next cdc property will be changed {cdc_property}")
+
+        cdc_settings[cdc_property] = cdc.options.toggle_cdc_property(cdc_property, cdc_settings[cdc_property])
+        self.log.debug(f"New table cdc extension state: {cdc_settings}")
+
+        self.log.info(f"Apply new cdc settigs for table {ks}.{table}: {cdc_settings}")
+        self._alter_table_with_cdc_properties(ks, table, cdc_settings)
+        self.log.debug(f"Verify new cdc settings on table {ks}.{table}")
+        self._verify_cdc_feature_status(ks, table, cdc_settings)
+        InfoEvent(f"{ks}.{table} have new cdc settings {cdc_settings}").publish()
+
+    def disrupt_run_cdcstressor_tool(self):
+        ks_tables_with_cdc = self.cluster.get_all_tables_with_cdc(self.target_node)
+        if not ks_tables_with_cdc:
+            self.log.warning("CDC is not enabled on any table. Skipping")
+            raise UnsupportedNemesis("CDC is not enabled on any table. Skipping")
+
+        ks, table = self.random.choice(ks_tables_with_cdc).split(".")
+        self._run_cdc_stressor_tool(ks, table)
+
+    def _run_cdc_stressor_tool(self, ks, table):
+        cdc_stressor_cmd = self.tester.params.get("stress_cdclog_reader_cmd")
+
+        if " -duration" not in cdc_stressor_cmd:
+            read_time = self.random.randint(5, 20)
+            cdc_stressor_cmd += f" -duration {read_time}m "
+
+        cdc_reader_thread = self.tester.run_cdclog_reader_thread(
+            stress_cmd=cdc_stressor_cmd, stress_num=1, keyspace_name=ks, base_table_name=table
+        )
+
+        self.tester.verify_cdclog_reader_results(cdc_reader_thread, update_es=False)
+
+    def _alter_table_with_cdc_properties(self, keyspace: str, table: str, cdc_settings: dict) -> None:
+        """Alter base table with cdc properties
+
+        Build valid query and alter table with cdc properties
+        :param keyspace: keyspace name
+        :type keyspace: str
+        :param table: base table name
+        :type table: str
+        :param cdc_enabled: is cdc enabled for base table, defaults to True
+        :type cdc_enabled: bool, optional
+        :param preimage: is preimage enabled for base table, defaults to False
+        :type preimage: bool, optional
+        :param postimage: is postimage enabled for base table, defaults to False
+        :type postimage: bool, optional
+        :param ttl: set ttl for scylla_cdc_log table, defaults to None
+        :type ttl: Optional[int], optional
+        """
+        cmd = f"ALTER TABLE {keyspace}.{table} WITH cdc = {cdc_settings};"
+        self.log.debug(f"Alter command: {cmd}")
+        self.actions_log.info(f"Alter table cdc properties on {keyspace}.{table} with cdc settings: {cdc_settings}")
+        with self.cluster.cql_connection_patient(self.target_node) as session:
+            session.execute(cmd)
+        # wait applying cdc configuration
+        time.sleep(30)
+
+    def _verify_cdc_feature_status(self, keyspace: str, table: str, cdc_settings: dict) -> None:
+        output = self.target_node.run_cqlsh(f"desc keyspace {keyspace}")
+        self.log.debug(output.stdout)
+
+        with self.cluster.cql_connection_patient(node=self.target_node) as session:
+            actual_cdc_settings = cdc.options.get_table_cdc_properties(session, keyspace, table)
+
+        if not cdc_settings["enabled"]:
+            assert actual_cdc_settings["enabled"] is False, (
+                f"CDC options was not disabled. Current: {actual_cdc_settings} expected: {cdc_settings}"
+            )
+        else:
+            assert actual_cdc_settings == cdc_settings, (
+                f"CDC extension settings are differs. Current: {actual_cdc_settings} expected: {cdc_settings}"
+            )
+
+    def disrupt_bootstrap_streaming_error(self):
+        """Abort bootstrap process at different point
+
+        During bootstrap new node stream data from token ring
+        If bootstrap is aborted, according to Failed topology
+        changes manual, the process could be restarted and node
+        should be added to cluster successfully. Nemesis terminate
+        the bootstrap streaming base on found log messages and then
+        remove ghost group0 members and restart bootstrap.
+
+        If node was not added anyway, clean it from cluster
+        and return the cluster to initial state(by num of nodes)
+        """
+        self.cluster.wait_all_nodes_un()
+
+        new_node: BaseNode = skip_on_capacity_issues(db_cluster=self.tester.db_cluster)(self.cluster.add_nodes)(
+            count=1,
+            dc_idx=self.target_node.dc_idx,
+            enable_auto_bootstrap=True,
+            rack=self.target_node.rack,
+            disruption_name=self.current_disruption,
+        )[0]
+        self.monitoring_set.reconfigure_scylla_monitoring()
+        self.actions_log.info(f"Added new node : {new_node.name}")
+        terminate_pattern = self.target_node.raft.get_random_log_message(
+            operation=TopologyOperations.BOOTSTRAP, seed=self.nemesis_seed
+        )
+        bootstrapabortmanager = NodeBootstrapAbortManager(
+            bootstrap_node=new_node, verification_node=self.target_node, actions_log=self.actions_log
+        )
+
+        with suppress_expected_unavailability_errors(), ignore_raft_applier_gate_closed_errors():
+            bootstrapabortmanager.run_bootstrap_and_abort_with_action(
+                terminate_pattern, abort_action=new_node.stop_scylla
+            )
+            bootstrapabortmanager.clean_and_restart_bootstrap_after_abort()
+
+            if not new_node.db_up() or (
+                new_node.db_up() and not self.target_node.raft.is_cluster_topology_consistent()
+            ):
+                with self.action_log_scope(f"Clean unbootrapped {new_node.name} node"):
+                    bootstrapabortmanager.clean_unbootstrapped_node()
+                raise BootstrapStreamErrorFailure(f"Node {new_node.name} failed to bootstrap. See log for more details")
+
+        if new_node.db_up() and self.target_node.raft.is_cluster_topology_consistent():
+            self.log.info("Wait 5 minutes with new topology")
+            time.sleep(300)
+            self.log.info("Decommission added node")
+            decommission_timeout = 7200
+            monitoring_decommission_timeout = decommission_timeout + 100
+            un_nodes = self.cluster.get_nodes_up_and_normal()
+            with (
+                self.node_allocator.run_nemesis(
+                    nemesis_label="BootstrapStreaminError", node_list=un_nodes
+                ) as verification_node,
+                FailedDecommissionOperationMonitoring(
+                    target_node=new_node, verification_node=verification_node, timeout=monitoring_decommission_timeout
+                ),
+            ):
+                with self.action_log_scope(f"Decommission {new_node.name} node"):
+                    self.cluster.decommission(new_node, timeout=decommission_timeout)
+
+    def disrupt_disable_binary_gossip_execute_major_compaction(self):
+        with (
+            suppress_expected_unavailability_errors(),
+            nodetool_context(node=self.target_node, start_command="disablebinary", end_command="enablebinary"),
+        ):
+            self.actions_log.info("Executed nodetool disablebinary")
+            self.target_node.run_nodetool("statusbinary")
+            self.target_node.run_nodetool("status")
+            time.sleep(5)
+            with nodetool_context(node=self.target_node, start_command="disablegossip", end_command="enablegossip"):
+                self.actions_log.info("Executed nodetool disablegossip")
+                self.target_node.run_nodetool("statusgossip")
+                self.target_node.run_nodetool("status", ignore_status=True)
+                time.sleep(30)
+                self._major_compaction()
+                self.actions_log.info("Executing enablegossip")
+            self.actions_log.info("Executing enablebinary")
+        self.target_node.run_nodetool("statusgossip")
+        self.target_node.run_nodetool("statusbinary")
+        time.sleep(30)
+        try:
+            self.cluster.wait_for_nodes_up_and_normal(nodes=[self.target_node])
+            self.target_node.run_cqlsh(
+                "SELECT * FROM system_schema.keyspaces;", num_retry_on_failure=20, retry_interval=3
+            )
+        except Exception:
+            # NOTE: restart the target node because it was the remedy for the problems with CQL workability
+            self.log.warning("'%s' node will be restarted to make the CQL work again", self.target_node)
+            self.actions_log.info(f"Restarting {self.target_node.name} node")
+            self.target_node.restart_scylla_server()
+            raise
+
+    def disrupt_serial_restart_elected_topology_coordinator(self):
+        """Serial restart of elected topology coordinator node,
+        should trigger new coordinator node election
+        """
+        if not self.target_node.raft.is_consistent_topology_changes_enabled:
+            raise UnsupportedNemesis("Consistent topology changes feature is disabled")
+
+        num_of_restarts = self.random.randint(1, len(self.cluster.nodes))
+        self.log.debug("Number of serial restart of topology coordinator: %s", num_of_restarts)
+        election_wait_timeout = self.random.choice([5, 10, 15])
+        self.log.debug("Wait new topology coordinator election timeout: %s", election_wait_timeout)
+        for num_of_restart in range(num_of_restarts):
+            with self.node_allocator.run_nemesis(nemesis_label="SearchCoordinator") as verification_node:
+                coordinator_node = get_topology_coordinator_node(verification_node)
+            if coordinator_node != self.target_node and coordinator_node.running_nemesis:
+                raise UnsupportedNemesis(
+                    f"Coordinator node is busy with {coordinator_node.running_nemesis}, Coordinator node was restarted: {num_of_restart}"
+                )
+            elif coordinator_node != self.target_node:
+                self.switch_target_node(coordinator_node)
+            self.log.debug("Coordinator node: %s, %s", coordinator_node, coordinator_node.name)
+            with (
+                self.action_log_scope(f"Stop Scylla coordinator {coordinator_node.name} node"),
+                suppress_expected_unavailability_errors(),
+            ):
+                self.target_node.stop_scylla()
+            self.log.debug("Wait random timeout %s to new coordinator will be elected", election_wait_timeout)
+            time.sleep(election_wait_timeout)
+            with self.node_allocator.run_nemesis(nemesis_label="SearchCoordinator") as verification_node:
+                new_coordinator_node = get_topology_coordinator_node(verification_node)
+                self.actions_log.info(f"New coordinator node elected: {new_coordinator_node.name}")
+            self.log.debug("New coordinator node: %s, %s", new_coordinator_node, new_coordinator_node.name)
+            with self.action_log_scope(f"Start Scylla on old coordinator {coordinator_node.name} node"):
+                self.target_node.start_scylla()
+            assert self.target_node != new_coordinator_node, (
+                f"New coordinator node was not elected while old one {coordinator_node.name} was stopped"
+            )
+
+    def disrupt_trigger_split_merge_tablets_with_alter(self):
+        """
+        Trigger split and merge tablets on target node while altering table with tablets enabled.
+        Verifies that after the alter operation is complete, the tablets are in a healthy state.
+
+        Uses ALTER TABLE/VIEW ... WITH tablets = {'min_tablet_count': N} to trigger split/merge.
+        This is the recommended approach per the ScyllaDB tablets team.
+        The min_tablet_count is a hint; actual split/merge depends on data size and shard limits.
+
+        The tablet count is intentionally not restored to the original value after the nemesis:
+        - This operation is non-disruptive (schema change only)
+        - Scylla will naturally adjust tablet counts based on data size conditions
+        - Subsequent nemesis runs will alternate between split (count=256) and merge (count=2)
+        """
+        if not is_tablets_feature_enabled(self.target_node):
+            raise UnsupportedNemesis("Tablets feature is not enabled on target node")
+
+        with self.cluster.cql_connection_patient(node=self.target_node, connect_timeout=600) as session:
+            ks_cfs_mvs = self.cluster.get_non_system_ks_cf_with_tablets_list(
+                db_node=self.target_node,
+                filter_empty_tables=False,
+                filter_out_table_with_counter=True,
+                filter_out_mv=False,
+            )
+            ks_cfs = self.cluster.get_non_system_ks_cf_with_tablets_list(
+                db_node=self.target_node,
+                filter_empty_tables=False,
+                filter_out_table_with_counter=True,
+                filter_out_mv=True,
+            )
+            mvs = set(ks_cfs_mvs) - set(ks_cfs)
+            ks_cfs = [(ks_cf, False) for ks_cf in ks_cfs] + [(ks_mv, True) for ks_mv in mvs]
+            if not ks_cfs:
+                raise UnsupportedNemesis(
+                    "Non-system keyspaces with enabled tablets are not found. nemesis can't be run"
+                )
+            log_followers = {}
+            cql_query = "ALTER {table} {ks_name}.{table_name} WITH tablets = {{'min_tablet_count': {count}, 'expected_data_size_in_gb': 100}}"
+
+            for ks_cf, is_mv in ks_cfs:
+                ks_name, table_name = ks_cf.split(".")
+                cql = f"SELECT count(*) from system.tablets where table_name = '{table_name}' ALLOW FILTERING"
+                result = session.execute(cql)
+                tablet_count = result.one().count
+                if tablet_count < 16:
+                    cql = cql_query.format(
+                        table="MATERIALIZED VIEW" if is_mv else "TABLE",
+                        ks_name=ks_name,
+                        table_name=table_name,
+                        count=256,
+                    )
+                    reg_exp = "Detected tablet split"
+                else:
+                    cql = cql_query.format(
+                        table="MATERIALIZED VIEW" if is_mv else "TABLE", ks_name=ks_name, table_name=table_name, count=2
+                    )
+                    reg_exp = "Detected tablet merge"
+                log_followers.update(
+                    {(ks_name, table_name, reg_exp): self.target_node.follow_system_log(patterns=[reg_exp])}
+                )
+                session.execute(cql)
+
+            for (ks_name, table_name, reg_exp), follower in log_followers.items():
+                wait_for(
+                    func=lambda: list(follower),
+                    timeout=900,
+                    text=f"Waiting for {reg_exp} on {ks_name}.{table_name}",
+                    throw_exc=False,
+                )
+
+    @contextlib.contextmanager
+    def argus_submit(
+        self,
+        nemesis_name: str,
+        start_time: int | float,
+        nemesis_event: DisruptionEvent,
+        description: str | None = None,
+        node: "BaseNode | None" = None,
+    ):
+        """Submit and finalize a nemesis run in Argus.
+
+        The optional *node* parameter allows callers that have not yet selected a
+        target node (e.g. precheck_nemesis) to pass a representative node
+        explicitly instead of relying on self.target_node.
+        """
+        effective_node = node if node is not None else self.target_node
+        argus_client = None
+        submitted = False
+        try:
+            argus_client = self.cluster.test_config.argus_client()
+            argus_client.submit_nemesis(
+                name=nemesis_name,
+                class_name=self.get_class_name(),
+                start_time=int(start_time),
+                target_name=effective_node.name,
+                target_ip=effective_node.public_ip_address,
+                target_shards=effective_node.scylla_shards,
+                description=description,
+            )
+            submitted = True
+        except Exception:
+            self.log.error("Error creating nemesis information in Argus", exc_info=True)
+
+        try:
+            yield
+        finally:
+            if submitted:
+                match nemesis_event.nemesis_status:
+                    case NemesisStatus.FAILED:
+                        message = nemesis_event.full_traceback
+                    case NemesisStatus.SKIPPED:
+                        message = nemesis_event.skip_reason
+                    case _:
+                        message = ""
+                try:
+                    argus_client.finalize_nemesis(
+                        name=nemesis_name,
+                        start_time=int(start_time),
+                        status=nemesis_event.nemesis_status,
+                        message=message,
+                    )
+                except Exception:
+                    self.log.error("Error finalizing nemesis information in Argus", exc_info=True)
+
+    @contextlib.contextmanager
+    def verify_nodes(self):
+        num_data_nodes_before = len(self.cluster.data_nodes)
+        num_zero_nodes_before = len(self.cluster.zero_nodes)
+        try:
+            yield
+        finally:
+            num_data_nodes_after = len(self.cluster.data_nodes)
+            num_zero_nodes_after = len(self.cluster.zero_nodes)
+            if num_data_nodes_before != num_data_nodes_after:
+                self.log.error(
+                    "num data nodes before %s and data nodes after %s does not match"
+                    % (num_data_nodes_before, num_data_nodes_after)
+                )
+            if self.cluster.params.get("use_zero_nodes") and num_zero_nodes_before != num_zero_nodes_after:
+                self.log.error(
+                    "num zero nodes before %s and zero nodes after %s does not match"
+                    % (num_zero_nodes_before, num_zero_nodes_after)
+                )
+
+    def log_on_all_nodes(self, msg, start_symbol=">", end_symbol="="):
+        self.log.debug(f"{start_symbol * 12} {msg} {start_symbol * 12}")
+        for nodes_set in (self.cluster, self.loaders):
+            nodes_set.log_message(f"{end_symbol * 12} {msg} {end_symbol * 12}")
+
+
+# Auto-discovery mechanism.
+# It walks through the entire package and finds all Monkeys (=child of NemesisBaseClass) or Runners (=child of NemesisRunner)
+# It adds then to __all__ and ensures that if you request ANYTHING from nemesis module, all nemesis will be loaded
+for _, module_name, _ in pkgutil.walk_packages(path=__path__, prefix="sdcm.nemesis."):
+    imported = importlib.import_module(module_name)
+    for item in dir(imported):
+        if item not in __all__:
+            obj = getattr(imported, item)
+            if inspect.isclass(obj) and (issubclass(obj, NemesisBaseClass) or issubclass(obj, NemesisRunner)):
+                globals()[item] = obj
+                __all__.append(item)

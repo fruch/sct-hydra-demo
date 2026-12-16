@@ -1,0 +1,79 @@
+test_metadata:
+  description: >-
+    Longevity test running a 48-hour scylla-bench timeseries write/read workload against a
+    TimeWindowCompactionStrategy table with ZSTD dictionary compression and a 3-hour TTL,
+    validating TWCS compaction scheduling and compression stability under sustained ingestion.
+  test_type: longevity
+  tier: tier1
+  duration_class: long
+  stress_tools:
+    - scylla-bench
+  workload: mixed
+  features:
+    - twcs
+    - tombstone-gc
+  team_ownership: scylladb/storage-qa
+
+# LONGEVITY TEST: TWCS 48H WITH ZSTD DICTIONARY COMPRESSION
+#
+# Purpose:
+#   Validates ScyllaDB stability under a 48-hour sustained time-series workload using
+#   Time-Window Compaction Strategy (TWCS) with 60-minute compaction windows, a 3-hour
+#   TTL, and ZSTD dictionary compression (ZstdWithDictsCompressor).
+#   - Surfaces issues with TWCS compaction scheduling under continuous ingestion
+#   - Validates ZSTD dictionary compression stability over extended periods
+#   - Extended duration helps detect memory leaks and performance regressions
+#
+# Cluster:
+#   - 6 DB nodes (i8g.large — ARM64/Graviton) + 3 loaders
+#   - Replication factor: 3
+#   - Nemesis: SisyphusMonkey every 15 min, after reaching the space threshold
+#
+# Workload (scylla-bench timeseries, 48h each):
+#   - Write: 36K ops/s max rate, 150 concurrency, 200K partitions × 100K rows × 2000B
+#   - Read (×2): half-normal + uniform distribution, write-rate=240 per thread
+#
+# Table Settings (applied via post_prepare_cql_cmds):
+#   - default_time_to_live: 10800 (3 hours)
+#   - TWCS: compaction_window_size=60 MINUTES
+#   - tombstone_gc: immediate
+#   - compression: ZstdWithDictsCompressor
+
+test_duration: 3000
+
+stress_cmd: [
+    "scylla-bench -workload=timeseries -mode=write -replication-factor=3 -partition-count=200000 -clustering-row-count=100000 -clustering-row-size=2000 -concurrency=150 -rows-per-request=1 -start-timestamp=SET_WRITE_TIMESTAMP -connection-count 100 -max-rate 18000 -timeout=120s -retry-number=30 -retry-interval=80ms,1s -duration=2880m"
+]
+# write-rate with timeseries workload for read mode
+# calculated from timeseries workload for write mode by formula:
+# write-rate = -max-rate / -concurrency = 18000 / 150 = 120
+stress_read_cmd: [
+    "scylla-bench -workload=timeseries -mode=read -partition-count=200000 -concurrency=150 -replication-factor=3 -clustering-row-count=100000 -clustering-row-size=2000  -rows-per-request=1 -start-timestamp=GET_WRITE_TIMESTAMP -write-rate 120 -distribution hnormal --connection-count 100 -duration=2880m -timeout=30s -retry-number=30 -retry-interval=80ms,1s",
+    "scylla-bench -workload=timeseries -mode=read -partition-count=200000 -concurrency=150 -replication-factor=3 -clustering-row-count=100000 -clustering-row-size=2000  -rows-per-request=1 -start-timestamp=GET_WRITE_TIMESTAMP -write-rate 120 -distribution uniform --connection-count 100 -duration=2880m -timeout=30s -retry-number=30 -retry-interval=80ms,1s"
+]
+
+n_db_nodes: 6
+n_loaders: 3
+
+sizing_db:
+  vcpu: 4
+  memory: '>=32'
+  local_disk_gb: '>=900'
+
+nemesis_class_name: 'SisyphusMonkey'
+# exclude nemeses that change TWCS parameters
+nemesis_selector: 'not ModifyTableCompactionMonkey and not ModifyTableTwcsWindowSizeMonkey and not ModifyTableDefaultTimeToLiveMonkey'
+nemesis_interval: 15
+nemesis_during_prepare: false
+space_node_threshold: 64424
+
+user_prefix: 'longevity-twcs-48h'
+
+post_prepare_cql_cmds: >-
+    ALTER TABLE scylla_bench.test
+    WITH default_time_to_live = 10800
+    AND compaction = {'class':'TimeWindowCompactionStrategy', 'compaction_window_size': 60, 'compaction_window_unit': 'MINUTES'}
+    AND tombstone_gc = {'mode':'immediate'}
+    AND compression = {'sstable_compression': 'ZstdWithDictsCompressor'}
+
+round_robin: true

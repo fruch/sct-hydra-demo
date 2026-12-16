@@ -1,0 +1,29 @@
+test_duration: 900
+
+user_prefix: 'cdc-replication-longevity'
+db_type: mixed_scylla
+
+n_db_nodes: 3
+instance_type_db: 'i4i.large'
+
+n_test_oracle_db_nodes: 1
+instance_type_db_oracle: 'i8g.large'
+
+n_loaders: 1
+instance_type_loader: 'c6i.large'
+
+
+nemesis_class_name: 'CategoricalMonkey'
+
+extra_network_interface: True
+
+gemini_cmd: |
+  --duration 30m
+  --concurrency 4
+  --mode write
+  --cql-features basic
+  --max-mutation-retries 100
+  --max-mutation-retries-backoff 100ms
+
+gemini_table_options:
+  - "cdc = {'enabled': true, 'ttl': 0}"

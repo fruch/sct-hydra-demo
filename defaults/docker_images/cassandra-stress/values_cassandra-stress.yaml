@@ -1,0 +1,2 @@
+cassandra-stress:
+  image: scylladb/cassandra-stress:4.2.0

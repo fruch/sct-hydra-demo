@@ -1,0 +1,2 @@
+minicloud:
+  image: ghcr.io/scylladb/minicloud:0.8.0

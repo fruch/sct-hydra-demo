@@ -1,0 +1,58 @@
+test_metadata:
+  description: >-
+    Performance test that runs a set of customer-derived cassandra-stress user
+    profiles (counters, time series, documents, events) for 60 minutes each on a
+    3-node cluster. Marked as not yet qualified, and no pipeline uses it.
+  test_type: performance
+  tier: ondemand
+  duration_class: medium
+  supported_backends:
+    - aws
+  stress_tools:
+    - cassandra-stress
+  workload: user-profile
+  features: []
+  team_ownership: scylladb/testing-infrastructure
+
+# TODO: need to qualify
+
+test_duration: 800
+
+n_db_nodes: 3
+n_loaders: 4
+
+instance_type_db: 'c3.large' # for cassandra we'll want 'm3.large'
+instance_type_loader: 'c5.2xlarge'
+instance_type_monitor: 't3.small'
+
+user_prefix: 'perf-user-profiles'
+space_node_threshold: 644245094
+
+
+cs_duration: '60m'
+cs_user_profiles:
+    - scylla-qa-internal/cust_a/analytics/counters.yaml
+    - scylla-qa-internal/cust_a/analytics/timeseries.yaml
+    - scylla-qa-internal/cust_a/features/doc1.yaml
+    - scylla-qa-internal/cust_a/offline/ctrs.yaml
+    - scylla-qa-internal/cust_a/online/doc1.yaml
+    - scylla-qa-internal/cust_a/online/doc2.yaml
+    - scylla-qa-internal/cust_a/online/doc3.yaml
+    - scylla-qa-internal/cust_a/users/users1.yaml
+    - scylla-qa-internal/cust_a/users/users2.yaml
+    - scylla-qa-internal/cust_b/events.yaml
+    - scylla-qa-internal/cust_c/group.yaml
+    - scylla-qa-internal/cust_d/short.yaml
+    - scylla-qa-internal/cust_e/events.yaml
+    - scylla-qa-internal/cust_s/case1.yaml
+    - scylla-qa-internal/cust_s/case2.yaml
+
+append_scylla_args: '--blocked-reactor-notify-ms 5 --abort-on-lsa-bad-alloc 1 --abort-on-seastar-bad-alloc --abort-on-internal-error 1 --abort-on-ebadf 1'
+
+backtrace_decoding: true
+backtrace_stall_decoding: false
+
+email_recipients: ['scylla-perf-results@scylladb.com']
+argus_email_report_template: email_report_performance.yaml
+
+adaptive_timeout_store_metrics: false

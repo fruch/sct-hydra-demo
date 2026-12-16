@@ -1,0 +1,90 @@
+test_metadata:
+  description: >-
+    Alternator longevity test with about 41 hours of load on a 6-node cluster with about 200GB of
+    data and SisyphusMonkey. Four YCSB loaders run 50/50 read and update with server and client
+    encryption and Alternator authorization enabled.
+  test_type: longevity
+  tier: tier2
+  duration_class: long
+  supported_backends:
+    - aws
+    - gce
+    - azure
+  stress_tools:
+    - ycsb
+  workload: alternator
+  features:
+    - tls-ssl
+    - authorization
+  team_ownership: scylladb/alternator
+
+test_duration: 3000
+prepare_write_cmd:
+  - >-
+    bin/ycsb load dynamodb -P workloads/workloadc -threads 20 -p recordcount=200200300
+    -p fieldcount=8 -p fieldlength=128 -p dataintegrity=true
+    -p insertstart=0 -p insertcount=50050075
+
+  - >-
+    bin/ycsb load dynamodb -P workloads/workloadc -threads 20 -p recordcount=200200300
+    -p fieldcount=8 -p fieldlength=128 -p dataintegrity=true
+    -p insertstart=50050075 -p insertcount=50050075
+
+  - >-
+    bin/ycsb load dynamodb -P workloads/workloadc -threads 20 -p recordcount=200200300
+    -p fieldcount=8 -p fieldlength=128 -p dataintegrity=true
+    -p insertstart=100100150 -p insertcount=50050075
+
+  - >-
+    bin/ycsb load dynamodb -P workloads/workloadc -threads 20 -p recordcount=200200300
+    -p fieldcount=8 -p fieldlength=128 -p dataintegrity=true
+    -p insertstart=150150225 -p insertcount=50050075
+
+stress_cmd: [
+  "bin/ycsb run dynamodb -P workloads/workloadc -threads 20 -p readproportion=0.5 -p updateproportion=0.5 -p recordcount=200200300 -p fieldcount=8 -p fieldlength=128 -p operationcount=2140000000 -p dataintegrity=true -p maxexecutiontime=147600",
+  "bin/ycsb run dynamodb -P workloads/workloadc -threads 20 -p readproportion=0.5 -p updateproportion=0.5 -p recordcount=200200300 -p fieldcount=8 -p fieldlength=128 -p operationcount=2140000000 -p dataintegrity=true -p maxexecutiontime=147600",
+  "bin/ycsb run dynamodb -P workloads/workloadc -threads 20 -p readproportion=0.5 -p updateproportion=0.5 -p recordcount=200200300 -p fieldcount=8 -p fieldlength=128 -p operationcount=2140000000 -p dataintegrity=true -p maxexecutiontime=147600",
+  "bin/ycsb run dynamodb -P workloads/workloadc -threads 20 -p readproportion=0.5 -p updateproportion=0.5 -p recordcount=200200300 -p fieldcount=8 -p fieldlength=128 -p operationcount=2140000000 -p dataintegrity=true -p maxexecutiontime=147600",
+]
+
+round_robin: true
+
+dynamodb_primarykey_type: HASH_AND_RANGE
+
+n_loaders: 4
+n_db_nodes: 6
+
+# Instance types
+sizing_db:
+  vcpu: '>=8'
+  memory: '>=64'
+  local_disk_gb: '>=1500'  # ~80% of i4i.2xlarge's 1875GB
+
+nemesis_class_name: 'SisyphusMonkey'
+nemesis_seed: 7
+nemesis_interval: 30
+nemesis_during_prepare: false
+
+user_prefix: 'alternator-48h'
+
+alternator_port: 8080
+
+docker_network: 'ycsb_net'
+
+# NOTE: authenticator/authorizer settings below are just to ease the test case lint and the validation code
+authenticator: 'PasswordAuthenticator'
+authenticator_user: 'cassandra'
+authenticator_password: 'cassandra'
+authorizer: 'CassandraAuthorizer'
+
+alternator_enforce_authorization: true
+alternator_access_key_id: 'alternator'
+alternator_secret_access_key: 'password'
+
+server_encrypt: true
+client_encrypt: true
+
+use_preinstalled_scylla: true
+
+grafana_screenshot_panels:
+  - dashboard_title: "Alternator"

@@ -1,0 +1,82 @@
+test_metadata:
+  description: >-
+    Roughly 12-hour Alternator Streams test on a 6-node cluster. YCSB loads a table of about 78M
+    items while hydra-kcl consumes the stream, then table_compare checks the source and destination
+    tables. The base config runs with NoOpMonkey.
+  test_type: longevity
+  tier: tier2
+  duration_class: medium
+  supported_backends:
+    - aws
+  stress_tools:
+    - ycsb
+  workload: alternator
+  features:
+    - alternator-streams
+  team_ownership: scylladb/alternator
+
+test_duration: 750
+
+prepare_write_cmd:
+  - >-
+    hydra-kcl -t usertable_streams --timeout 32400
+
+  - >-
+    bin/ycsb load dynamodb -P workloads/workloadc -threads 10 -p recordcount=78125000
+    -p fieldcount=1 -p fieldlength=128 -p dataintegrity=true
+    -p insertstart=0 -p insertcount=39062500 -p table=usertable_streams
+
+  - >-
+    bin/ycsb load dynamodb -P workloads/workloadc -threads 10 -p recordcount=78125000
+    -p fieldcount=1 -p fieldlength=128 -p dataintegrity=true
+    -p insertstart=39062500 -p insertcount=39062500 -p table=usertable_streams
+
+  - >-
+    table_compare interval=120 ; timeout=32400 ; src_table="alternator_usertable_streams".usertable_streams ; dst_table="alternator_usertable_streams-dest"."usertable_streams-dest"
+
+stress_cmd:
+  - >-
+    bin/ycsb run dynamodb -P workloads/workloadc -threads 80
+    -p readproportion=1.0 -p updateproportion=0.0 -p recordcount=78125000
+    -p fieldcount=1 -p fieldlength=128 -p operationcount=78125000
+    -p insertstart=0 -p insertcount=78125000
+    -p dataintegrity=true -p table=usertable_streams
+
+  - >-
+    bin/ycsb run dynamodb -P workloads/workloadc -threads 80
+    -p readproportion=1.0 -p updateproportion=0.0 -p recordcount=78125000
+    -p fieldcount=1 -p fieldlength=128 -p operationcount=78125000
+    -p insertstart=0 -p insertcount=78125000
+    -p dataintegrity=true -p table=usertable_streams-dest
+
+round_robin: true
+
+n_loaders: 3
+n_db_nodes: 6
+
+sizing_db:
+  vcpu: 16
+  # OCI DenseIO.E5 at 16 vCPUs provides only 96 GB (12 GB/OCPU fixed ratio).
+  # Lowered from >=128 to >=96 so OCI can match; other clouds still pick >=128 naturally.
+  memory: '>=96'
+  local_disk_gb: '>=3000'  # ~80% of i4i.4xlarge's 3750GB
+sizing_loader:
+  vcpu: 16
+  memory: '>=32'
+
+nemesis_class_name: 'NoOpMonkey'
+
+user_prefix: 'alternator-streams-4h'
+space_node_threshold: 64424
+experimental_features:
+  - alternator-streams
+
+alternator_port: 8080
+dynamodb_primarykey_type: HASH
+
+docker_network: 'ycsb_net'
+
+use_mgmt: false # just to make setup quicker for now
+
+grafana_screenshot_panels:
+  - dashboard_title: "Alternator"

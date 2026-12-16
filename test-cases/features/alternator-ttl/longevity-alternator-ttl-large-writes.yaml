@@ -1,0 +1,95 @@
+test_metadata:
+  description: >-
+    Long-running Alternator TTL test with large items (11 fields of 1KB) on a 6-node cluster. Four
+    YCSB loaders write items with an 8-minute TTL to a non-LWT table, with a 10-minute TTL scan period
+    and no nemesis, to check expiry under large writes.
+  test_type: features
+  tier: tier2
+  duration_class: long
+  supported_backends:
+    - aws
+  stress_tools:
+    - ycsb
+  workload: alternator
+  features:
+    - authorization
+  team_ownership: scylladb/alternator
+
+test_duration: 3000
+
+# ( The prepare_write_cmd is just a dummy in order to trigger post_prepare_cql_cmds )
+prepare_write_cmd:
+  - >-
+    bin/ycsb load dynamodb -P workloads/workloadc -threads 1 -p recordcount=11
+    -p fieldcount=11 -p fieldlength=1024
+    -p insertstart=0 -p insertcount=10  -p table=usertable_no_lwt
+
+stress_cmd:
+  - >-
+    bin/ycsb load dynamodb -P workloads/workloadc -threads 16 -p recordcount=8589934401
+    -p fieldcount=11 -p fieldlength=1024
+    -p insertstart=0 -p insertcount=80100150  -p table=usertable_no_lwt -p dynamodb.ttlKey=ttl -p dynamodb.ttlDuration=480
+
+  - >-
+    bin/ycsb load dynamodb -P workloads/workloadc -threads 16 -p recordcount=8589934401
+    -p fieldcount=11 -p fieldlength=1024
+    -p insertstart=80100150 -p insertcount=80100150 -p table=usertable_no_lwt -p dynamodb.ttlKey=ttl -p dynamodb.ttlDuration=480
+
+  - >-
+    bin/ycsb load dynamodb -P workloads/workloadc -threads 16 -p recordcount=8589934401
+    -p fieldcount=11 -p fieldlength=1024
+    -p insertstart=240300450 -p insertcount=80100150  -p table=usertable_no_lwt -p dynamodb.ttlKey=ttl -p dynamodb.ttlDuration=480
+
+  - >-
+    bin/ycsb load dynamodb -P workloads/workloadc -threads 16 -p recordcount=8589934401
+    -p fieldcount=11 -p fieldlength=1024
+    -p insertstart=360450675 -p insertcount=80100150 -p table=usertable_no_lwt -p dynamodb.ttlKey=ttl -p dynamodb.ttlDuration=480
+
+round_robin: true
+
+dynamodb_primarykey_type: HASH_AND_RANGE
+
+n_loaders: 4
+sizing_db:
+  vcpu: '>=8'
+  memory: '>=64'
+  local_disk_gb: '>=1500'  # ~80% of i4i.2xlarge's 1875GB
+n_db_nodes: 6
+
+nemesis_class_name: 'NoOpMonkey'
+nemesis_seed: 7
+nemesis_interval: 30
+nemesis_during_prepare: false
+
+user_prefix: 'alternator-ttl-large-writes'
+
+alternator_port: 8080
+
+docker_network: 'ycsb_net'
+
+# NOTE: authenticator/authorizer settings below are just to ease the test case lint and the validation code
+authenticator: 'PasswordAuthenticator'
+authenticator_user: 'cassandra'
+authenticator_password: 'cassandra'
+authorizer: 'CassandraAuthorizer'
+
+alternator_enforce_authorization: true
+alternator_access_key_id: 'alternator'
+alternator_secret_access_key: 'password'
+
+# Set Alternator TTL parameters
+# ---------------------------------------------
+# TTL mode is experimental in version 5.1.
+# Enable TTL feature in Scylla.
+# Scan interval: 10 minutes
+# TTL (YCSB parameter): 8 minutes.
+# gc_grace_seconds: 20 minutes
+experimental_features:
+  - alternator-ttl
+append_scylla_yaml:
+  alternator_ttl_period_in_seconds: 600
+
+post_prepare_cql_cmds: "ALTER TABLE alternator_usertable_no_lwt.usertable_no_lwt with gc_grace_seconds = 1200;"
+
+grafana_screenshot_panels:
+  - dashboard_title: "Alternator"
