@@ -1,0 +1,22 @@
+test_duration: 500
+n_db_nodes: 3
+n_test_oracle_db_nodes: 1
+n_loaders: 1
+instance_type_db: 'i7i.xlarge'
+instance_type_loader: 'm7i.xlarge'
+
+user_prefix: 'gemini-basic-3h'
+
+nemesis_class_name: 'SisyphusMonkey'
+nemesis_selector: "run_with_gemini and not disruptive"
+nemesis_interval: 5
+
+gemini_cmd: |
+  --duration 3h
+  --warmup 30m
+  --concurrency 50
+  --mode mixed
+
+gemini_log_cql_statements: true
+
+db_type: mixed_scylla

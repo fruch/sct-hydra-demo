@@ -1,0 +1,16 @@
+{
+  "found": [],
+  "in_progress": [],
+  "completed": [],
+  "uploaded": [],
+  "exception": {
+    "__instance__": "invoke.exceptions.UnexpectedExit",
+    "result": {
+      "__instance__": "fabric.runners.Result",
+      "stdout": "",
+      "stderr": "",
+      "exited": 1
+    },
+    "reason": null
+  }
+}

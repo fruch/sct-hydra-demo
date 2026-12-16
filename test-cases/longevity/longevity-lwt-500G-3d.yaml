@@ -1,0 +1,34 @@
+test_duration: 4450
+prepare_write_cmd: ["cassandra-stress user profile=/tmp/c-s_lwt_big_data.yaml n=133333333 ops'(insert_query=1)' cl=QUORUM -mode native cql3 -rate threads=100 -pop seq=1..133333333",
+                    "cassandra-stress user profile=/tmp/c-s_lwt_big_data.yaml n=133333333 ops'(insert_query=1)' cl=QUORUM -mode native cql3 -rate threads=100 -pop seq=133333334..266666666",
+                    "cassandra-stress user profile=/tmp/c-s_lwt_big_data.yaml n=133333333 ops'(insert_query=1)' cl=QUORUM -mode native cql3 -rate threads=100 -pop seq=266666667..400000000",
+                    "cassandra-stress user profile=/tmp/lwt_builtin_functions.yaml n=33333333 ops'(insert_query=1)' cl=QUORUM -mode native cql3 -rate threads=50 -pop seq=1..33333333",
+                    "cassandra-stress user profile=/tmp/lwt_builtin_functions.yaml n=33333333 ops'(insert_query=1)' cl=QUORUM -mode native cql3 -rate threads=50 -pop seq=33333334..66666666",
+                    "cassandra-stress user profile=/tmp/lwt_builtin_functions.yaml n=33333333 ops'(insert_query=1)' cl=QUORUM -mode native cql3 -rate threads=50 -pop seq=66666667..100000000",
+                   ]
+stress_cmd: ["cassandra-stress user profile=/tmp/c-s_lwt_big_data.yaml ops'(lwt_update_one_column=1,lwt_update_two_columns=1,lwt_deletes=1)' cl=QUORUM duration=3420m -mode native cql3 -rate threads=10" ,
+             "cassandra-stress user profile=/tmp/c-s_lwt_big_data.yaml ops'(lwt_update_one_column=1,lwt_update_two_columns=1,lwt_deletes=1)' cl=QUORUM duration=3420m -mode native cql3 -rate threads=10",
+             "cassandra-stress user profile=/tmp/lwt_builtin_functions.yaml ops'(lwt_update_by_pk=1,lwt_update_by_ck=1)' cl=QUORUM duration=3420m -mode native cql3 -rate threads=10 -pop seq=1..33333333",
+             "cassandra-stress user profile=/tmp/lwt_builtin_functions.yaml ops'(lwt_update_by_pk=1,lwt_update_by_ck=1)' cl=QUORUM duration=3420m -mode native cql3 -rate threads=10 -pop seq=33333334..66666666",
+             "cassandra-stress user profile=/tmp/lwt_builtin_functions.yaml ops'(lwt_update_by_pk=1,lwt_update_by_ck=1)' cl=QUORUM duration=3420m -mode native cql3 -rate threads=10 -pop seq=66666667..100000000"
+            ]
+stress_read_cmd: ["cassandra-stress user profile=/tmp/c-s_lwt_big_data.yaml ops'(select=1)' cl=SERIAL duration=3420m -mode native cql3 -rate threads=10" ]
+
+n_db_nodes: 6
+n_loaders: 3
+round_robin: true
+
+instance_type_db: 'i4i.2xlarge'
+instance_type_loader: 'c6i.2xlarge'
+
+nemesis_class_name: 'SisyphusMonkey'
+nemesis_seed: '019'
+nemesis_interval: 5
+nemesis_during_prepare: false
+space_node_threshold: 64424
+
+user_prefix: 'longevity-lwt-500G-3d'
+# Set tombstone_gc to 'repair' + a propagation_delay_in_seconds of 5 minutes for the tombstone-gc-verification table:
+# Disabled due to https://github.com/scylladb/scylladb/issues/23743
+# post_prepare_cql_cmds: "ALTER TABLE cqlstress_lwt_example.blogposts with tombstone_gc = {'mode': 'repair', 'propagation_delay_in_seconds':'300'};"
+# run_tombstone_gc_verification: '{"ks_cf": "cqlstress_lwt_example.blogposts", "interval": 300, "propagation_delay_in_seconds": 300}' # 'ks.cf, interval(sec), propagation_delay_in_seconds(sec)'

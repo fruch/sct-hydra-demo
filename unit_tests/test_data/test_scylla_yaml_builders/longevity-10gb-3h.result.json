@@ -1,0 +1,25 @@
+{
+  "broadcast_address": "__NODE_IPV6_ADDRESS__",
+  "listen_address": "__NODE_IPV6_ADDRESS__",
+  "endpoint_snitch": "org.apache.cassandra.locator.GossipingPropertyFileSnitch",
+  "rpc_address": "__NODE_IPV6_ADDRESS__",
+  "cluster_name": "dummy_cluster",
+  "seed_provider": [
+    {
+      "class_name": "org.apache.cassandra.locator.SimpleSeedProvider",
+      "parameters": [
+        {
+          "seeds": "__SEED_NODE_IPS__"
+        }
+      ]
+    }
+  ],
+  "broadcast_rpc_address": "__NODE_IPV6_ADDRESS__",
+  "experimental_features": [],
+  "prometheus_address": "__NODE_IPV6_ADDRESS__",
+  "enable_ipv6_dns_lookup": true,
+  "alternator_enforce_authorization": false,
+  "auto_bootstrap": true,
+  "listen_interface": "eth0",
+  "hinted_handoff_enabled": false
+}

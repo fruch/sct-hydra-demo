@@ -1,0 +1,4 @@
+azure_region_name: 'eastus'
+azure_instance_type_db: 'Standard_L8s_v3'
+azure_image_db: ''
+internode_compression: 'all'

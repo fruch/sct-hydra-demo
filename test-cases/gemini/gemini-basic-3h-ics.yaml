@@ -1,0 +1,21 @@
+test_duration: 500
+n_db_nodes: 3
+n_test_oracle_db_nodes: 1
+n_loaders: 1
+instance_type_db: 'i7i.large'
+instance_type_loader: 'm7i.large'
+
+user_prefix: 'ics-gemini-basic-3h'
+ami_db_scylla_user: 'centos'
+
+gemini_cmd: |
+  --duration 3h
+  --warmup 30m
+  --concurrency 50
+  --mode mixed
+
+gemini_table_options:
+  - "compaction={'class': 'IncrementalCompactionStrategy'}"
+gemini_log_cql_statements: true
+
+db_type: mixed_scylla

@@ -1,0 +1,28 @@
+test_duration: 500
+n_db_nodes: 6
+n_test_oracle_db_nodes: 1
+n_loaders: 1
+instance_type_db: 'i7i.large'
+instance_type_loader: 'm7i.large'
+
+user_prefix: 'ics-cdc-gemini-basic-3h'
+ami_db_scylla_user: 'centos'
+
+nemesis_class_name: 'SisyphusMonkey'
+nemesis_selector: "run_with_gemini"
+nemesis_interval: 5
+
+gemini_cmd: |
+  --duration 3h
+  --warmup 30m
+  --concurrency 50
+  --mode write
+
+gemini_table_options:
+  - "cdc={'enabled': true, 'preimage': true, 'postimage': true}"
+  - "compaction={'class': 'IncrementalCompactionStrategy'}"
+gemini_log_cql_statements: true
+
+stress_cdclog_reader_cmd: "cdc-stressor -duration 215m -stream-query-round-duration 30s"
+
+db_type: mixed_scylla

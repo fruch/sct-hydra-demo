@@ -1,0 +1,33 @@
+# test runs 4 subtest with duration 60 min
+# and time for clear table between subtest
+test_duration: 500
+
+stress_cmd_w: "cassandra-stress write no-warmup cl=QUORUM duration=60m -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode cql3 native -rate threads=100 -pop seq=1..30000000"
+stress_cdclog_reader_cmd: "cdc-stressor -duration 70m -stream-query-round-duration 30s"
+store_cdclog_reader_stats_in_es: false
+stress_cdc_log_reader_batching_enable: true
+
+
+n_db_nodes: 3
+n_loaders: 4
+
+instance_type_loader: 'c4.2xlarge'
+instance_type_monitor: 't3.small'
+instance_type_db: 'i3.2xlarge'
+
+user_prefix: 'perf-cdc-mixed'
+space_node_threshold: 644245094
+
+
+store_perf_results: true
+append_scylla_args: '--blocked-reactor-notify-ms 5 --abort-on-lsa-bad-alloc 1 --abort-on-seastar-bad-alloc --abort-on-internal-error 1 --abort-on-ebadf 1'
+
+
+experimental_features:
+  - cdc
+
+email_recipients: ['scylla-perf-results@scylladb.com', 'cdc@scylladb.com']
+backtrace_decoding: false
+argus_email_report_template: email_report_performance.yaml
+
+adaptive_timeout_store_metrics: false

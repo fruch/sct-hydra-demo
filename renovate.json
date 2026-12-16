@@ -1,0 +1,59 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "schedule": ["every weekend"],
+  "labels": [
+    "renovate",
+    "dependencies",
+    "New Hydra Version"
+  ],
+  "enabledManagers": [
+    "pip_requirements",
+    "pip_setup",
+    "pipenv",
+    "poetry",
+    "github-actions",
+    "helm-values"
+  ],
+  "packageRules": [
+    {
+      "groupName": "All pip dependencies",
+      "matchManagers": ["pip_requirements", "pip_setup", "pipenv", "poetry"],
+      "packageNames": ["!scylla-driver"],
+      "enabled": true
+    },
+    {
+      "groupName": "all non-major dependencies",
+      "groupSlug": "all-minor-patch",
+      "matchPackageNames": [
+        "*"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "enabled": false
+    },
+    {
+      "packageNames": ["scylla-driver"],
+      "enabled": true
+    },
+    {
+      "groupName": "All Helm values files",
+      "matchManagers": ["helm-values"],
+      "enabled": true
+    }
+  ],
+  "vulnerabilityAlerts": {
+    "enabled": true
+  },
+  "osvVulnerabilityAlerts": true,
+  "helm-values": {
+    "fileMatch": ["(^|/)values_.*\\.ya?ml$"]
+  },
+  "pip_requirements": {
+    "fileMatch": ["requirements\\.txt", "requirements\\.in"]
+  }
+}

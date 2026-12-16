@@ -1,0 +1,19 @@
+test_duration: 360
+
+stress_cmd: "cassandra-stress write cl=QUORUM n=1200300 -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode cql3 native -rate threads=200 -pop seq=400200300..600200300"
+stress_read_cmd: "cassandra-stress read cl=QUORUM n=1200300 -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3)' -mode cql3 native -rate threads=200 -pop seq=400200300..600200300"
+
+instance_type_db: 'i4i.large'
+instance_type_loader: 'c6i.large'
+
+region_name: 'us-east-1'
+n_db_nodes: '3'
+n_loaders: 1
+
+user_prefix: manager-upgrade
+space_node_threshold: 6442
+ip_ssh_connections: 'private'
+
+manager_prometheus_port: 10091
+
+aws_instance_profile_name_db: 'qa-scylla-manager-backup-instance-profile'

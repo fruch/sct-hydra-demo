@@ -1,0 +1,35 @@
+{
+  "broadcast_address": "__NODE_PRIVATE_ADDRESS__",
+  "broadcast_rpc_address": "__NODE_PRIVATE_ADDRESS__",
+  "listen_address": "__NODE_PRIVATE_ADDRESS__",
+  "endpoint_snitch": "org.apache.cassandra.locator.GossipingPropertyFileSnitch",
+  "rpc_address": "__NODE_PRIVATE_ADDRESS__",
+  "cluster_name": "dummy_cluster",
+  "seed_provider": [
+    {
+      "class_name": "org.apache.cassandra.locator.SimpleSeedProvider",
+      "parameters": [
+        {
+          "seeds": "__SEED_NODE_IPS__"
+        }
+      ]
+    }
+  ],
+  "authenticator": "org.apache.cassandra.auth.PasswordAuthenticator",
+  "auth_superuser_name": "cassandra",
+  "auth_superuser_salted_password": "$6$x7IFjiX5VCpvNiFk$2IfjTvSyGL7zerpV.wbY7mJjaRCrJ/68dtT3UpT.sSmNYz1bPjtn3mH.kJKFvaZ2T4SbVeBijjmwGjcb83LlV/",
+  "server_encryption_options": {
+    "internode_encryption": "all",
+    "certificate": "/etc/scylla/ssl_conf/db.crt",
+    "keyfile": "/etc/scylla/ssl_conf/db.key",
+    "truststore": "/etc/scylla/ssl_conf/ca.pem"
+  },
+  "experimental_features": [],
+  "saslauthd_socket_path": "/run/saslauthd/mux",
+  "prometheus_address": "0.0.0.0",
+  "alternator_enforce_authorization": false,
+  "auto_bootstrap": true,
+  "enable_ipv6_dns_lookup": false,
+  "listen_interface": "eth0",
+  "hinted_handoff_enabled": false
+}

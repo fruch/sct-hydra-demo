@@ -1,0 +1,67 @@
+# See https://pre-commit.com for more information
+# See https://pre-commit.com/hooks.html for more hooks
+repos:
+-   repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+    -   id: trailing-whitespace
+        language: system  # Override the language
+        exclude: >
+            (?x)^(
+                \.git/.*|
+                data_dir/latte_stress_output\.log|
+                argus/.*
+            )$
+    -   id: end-of-file-fixer
+        language: system  # Override the language
+        exclude: ^(\.git/.*|argus/.*)$
+    -   id: check-yaml
+        language: system  # Override the language
+        args:
+        - --allow-multiple-documents
+        exclude: >
+            (?x)^(
+                tests/.*|
+                data_dir/scylla\.yaml|
+                sdcm/k8s_configs/minio/templates/.*|
+                sdcm/k8s_configs/monitoring/prometheus-operator/.*|
+                sdcm/k8s_configs/provisioner/templates/.*|
+                sdcm/k8s_configs/eks/storageclass_gp3.yaml
+            )$
+    -   id: check-added-large-files
+        language: system  # Override the language
+        exclude: >
+            (?x)^(
+                sdcm/k8s_configs/monitoring/prometheus-operator/.*
+            )$
+    -   id: check-json
+        language: system  # Override the language
+    -   id: detect-aws-credentials
+        language: system  # Override the language
+        args: [--allow-missing-credentials]
+    -   id: detect-private-key
+        language: system  # Override the language
+        exclude: ^data_dir/ssl_conf/.*$
+
+-   repo: local
+    hooks:
+    -   id: ruff-format
+        name: ruff-format
+        entry: ruff format
+        language: system
+        types: [python]
+        exclude: '(\.sh$|argus/.*)'
+
+    -   id: ruff
+        name: ruff
+        entry: ruff check --fix --preview
+        language: system
+        types: [python]
+        exclude: ^argus/.*$
+
+- repo: https://github.com/alessandrojcm/commitlint-pre-commit-hook
+  rev: v9.22.0
+  hooks:
+      - id: commitlint
+        stages: [commit-msg]
+        language_version: 16.15.1

@@ -1,0 +1,17 @@
+test_duration: 300
+n_db_nodes: 3
+n_loaders: 1
+instance_type_db: 'i7i.4xlarge'
+instance_type_loader: 'm7i.xlarge'
+user_prefix: 'gemini-cdc-preimage-write'
+
+gemini_cmd: |
+  --duration 3h
+  --concurrency 30
+  --mode write
+
+gemini_table_options:
+  - "cdc={'enabled': true, 'preimage': true}"
+gemini_log_cql_statements: true
+
+db_type: scylla

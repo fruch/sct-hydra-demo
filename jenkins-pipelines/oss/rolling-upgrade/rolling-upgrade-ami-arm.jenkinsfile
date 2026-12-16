@@ -1,0 +1,14 @@
+#!groovy
+
+// trick from https://github.com/jenkinsci/workflow-cps-global-lib-plugin/pull/43
+def lib = library identifier: 'sct@snapshot', retriever: legacySCM(scm)
+
+rollingUpgradePipeline(
+    backend: 'aws',
+    base_versions: '2024.1,2025.1',  // SCYLLADB-3508: skip bases whose images point at pruned repo snapshots
+    linux_distro: 'ubuntu-focal',
+    use_preinstalled_scylla: true,
+    test_name: 'upgrade_test.UpgradeTest.test_rolling_upgrade',
+    test_config: '''["test-cases/upgrades/rolling-upgrade.yaml", "configurations/arm_instance_types/im4gn_2xlarge.yaml", "configurations/auth_cassandra.yaml"]''' ,
+    internode_compression: 'all'
+)
