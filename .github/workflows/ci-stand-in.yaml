@@ -1,0 +1,34 @@
+name: CI stand-in (Jenkins PR build)
+
+# DEMO only: stands in for the Jenkins PR build, which runs `hydra.sh` on the PR's code.
+# It shows where the PR's CI gets its image from: a pull of the published tag, or a local build.
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read   # DEMO: ghcr package may be private; Docker Hub needs no login to read
+
+jobs:
+  hydra:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+      - name: Log in to ghcr.io (read only)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Image this commit needs
+        run: |
+          ./docker/env/hydra.sh --print-image 2>/dev/null | grep -q '^ghcr' \
+            && echo "hash flow: $(./docker/env/hydra.sh --print-image)" \
+            || echo "version flow: ghcr.io/fruch/hydra:v$(cat docker/env/version)"
+      - name: Run sct.py --help through hydra.sh (pull, or build locally)
+        run: ./docker/env/hydra.sh --help
