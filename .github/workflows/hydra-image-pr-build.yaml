@@ -1,0 +1,87 @@
+# Build the hydra image of a branch-2025.1 pull request (SCT-1570 B3, spec: split flow).
+# Adding 'New Hydra Version' builds the image of the PR head with no secret and a read-only token,
+# and uploads it with the PR number. hydra-image-publish.yaml (workflow_run, from master) checks the
+# PR through the API, pushes the image and commits docker/env/version and requirements.txt.
+#
+# A pull_request run takes this file from the merge ref, so branch-2025.1 carries it.
+# The `name:` must match the `workflows:` entry of hydra-image-publish.yaml.
+name: Build hydra image for a PR
+
+on:
+  pull_request:
+    types: [labeled]
+    paths:
+      - 'docker/env/Dockerfile'
+      - 'docker/env/build_n_push.sh'
+      - 'requirements.in'
+      - 'requirements.txt'
+      - 'pyproject.toml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}-${{ github.event.label.name == 'New Hydra Version' && 'build' || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # To build again, remove and add the label.
+    if: github.event.label.name == 'New Hydra Version'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Check if the image is built already
+        id: check
+        run: |
+          # fetch-depth 1: only the tip commit is seen, as in build-docker-image.yaml
+          if [[ "$(git log -1 --pretty=%s)" == *"chore(hydra): create image"* ]]; then
+              echo "The PR head is a version commit already, nothing to build"
+              echo "built=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install uv
+        if: steps.check.outputs.built != 'true'
+        run: pip install uv==0.13.8
+
+      - name: Build the image, no push
+        if: steps.check.outputs.built != 'true'
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          LABEL: ${{ github.event.label.name }}
+          ACTION: ${{ github.event.action }}
+        run: |
+          tag="$(cut -d'-' -f1 docker/env/version | awk -F. '{print $1"."$2+1}')-PR${PR}-${HEAD_SHA:0:7}"
+          echo "$tag" > docker/env/version
+          HYDRA_NO_PUSH=1 ./docker/env/build_n_push.sh
+          mkdir hydra-image pr-event
+          docker save "ghcr.io/fruch/hydra:v${tag}" | zstd -T0 -3 > hydra-image/image.tar.zst
+          echo "$tag" > hydra-image/tag
+          cp requirements.txt hydra-image/requirements.txt
+          ls -la hydra-image
+          echo "$PR" > pr-event/number
+          echo "$ACTION" > pr-event/action
+          echo "$LABEL" > pr-event/label
+
+      - name: Upload the PR event
+        if: steps.check.outputs.built != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pr-event
+          path: pr-event
+          retention-days: 1
+
+      - name: Upload the image
+        if: steps.check.outputs.built != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hydra-image
+          path: hydra-image
+          retention-days: 1
+          compression-level: 0
