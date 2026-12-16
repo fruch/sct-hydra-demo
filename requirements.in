@@ -1,3 +1,4 @@
+# DEMO scenario C2: head moves during the build, nothing may be published
 PyYAML==6.0.1
 paramiko==3.5.0
 fabric==2.6.0
