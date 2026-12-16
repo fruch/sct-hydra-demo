@@ -1,3 +1,4 @@
+# DEMO scenario C: a dependency change on branch-2025.1 (needs New Hydra Version)
 PyYAML==6.0.1
 paramiko==3.5.0
 fabric==2.6.0
