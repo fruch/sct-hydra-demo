@@ -1,0 +1,112 @@
+# Publish the hydra image of a branch-2025.1 pull request (SCT-1570 B3, spec: split flow).
+# hydra-image-pr-build.yaml on branch-2025.1 builds the image on pull_request, with no secret and a
+# read-only token, and uploads it. This workflow runs on workflow_run, always from master. It never
+# checks out or runs code from the pull request: it checks the PR through the API, loads the image
+# tarball (which runs nothing), pushes it, and commits docker/env/version and requirements.txt.
+#
+# DEMO: the registry is ghcr.io/fruch/hydra (GITHUB_TOKEN, packages: write) instead of Docker Hub,
+# and the gate is "write access to the repo" instead of "member of team dev" (no org here).
+#
+# The `workflows:` name must match the build workflow's `name:`. A rename stops the publish.
+name: Publish hydra image for a PR
+
+on:
+  workflow_run:
+    workflows: ['Build hydra image for a PR']
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  event:
+    if: github.event.workflow_run.conclusion == 'success'
+    permissions:
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/pr-event-read.yaml
+
+  publish:
+    needs: event
+    if: >-
+      fromJSON(needs.event.outputs.pr).current
+      && fromJSON(needs.event.outputs.pr).label == 'New Hydra Version'
+      && fromJSON(needs.event.outputs.pr).base == 'branch-2025.1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read      # download the artifact
+      contents: write    # the version commit
+      packages: write    # DEMO: ghcr push; upstream uses the Docker Hub secrets here
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      PR: ${{ fromJSON(needs.event.outputs.pr).number }}
+      AUTHOR: ${{ fromJSON(needs.event.outputs.pr).author }}
+      AUTHOR_TYPE: ${{ fromJSON(needs.event.outputs.pr).author_type }}
+      HEAD_REPO: ${{ fromJSON(needs.event.outputs.pr).head_repo }}
+      HEAD_REF: ${{ fromJSON(needs.event.outputs.pr).head_ref }}
+      HEAD_SHA: ${{ fromJSON(needs.event.outputs.pr).head_sha }}
+      IMAGE_REPO: ghcr.io/fruch/hydra
+    steps:
+      - name: Check the author
+        run: |
+          if [[ "$AUTHOR_TYPE" == "Bot" ]]; then echo "author $AUTHOR is a bot"; exit 0; fi
+          # DEMO gate; upstream: GET orgs/scylladb/teams/dev/memberships/$AUTHOR with AUTO_BACKPORT_TOKEN
+          permission=$(gh api "repos/$GH_REPO/collaborators/$AUTHOR/permission" --jq .permission)
+          case "$permission" in
+            admin|maintain|write) echo "author $AUTHOR has $permission" ;;
+            *) echo "::error::author $AUTHOR ($permission) may not publish an image"; exit 1 ;;
+          esac
+
+      - name: Download the image
+        run: gh run download "$RUN_ID" --name hydra-image --dir hydra-image
+
+      - name: Check the tag
+        id: tag
+        run: |
+          tag=$(head -c 64 hydra-image/tag | tr -d '\n')
+          [[ "$tag" =~ ^[0-9]+\.[0-9]+-PR[0-9]+-[0-9a-f]{7}$ ]] || { echo "::error::bad tag '$tag'"; exit 1; }
+          version=$(gh api "repos/$GH_REPO/contents/docker/env/version?ref=$HEAD_SHA" -H "Accept: application/vnd.github.raw")
+          expected="$(cut -d'-' -f1 <<< "$version" | awk -F. '{print $1"."$2+1}')-PR${PR}-${HEAD_SHA:0:7}"
+          [[ "$tag" == "$expected" ]] || { echo "::error::artifact tag $tag, expected $expected"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "image=${IMAGE_REPO}:v${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Push the image
+        env:
+          IMAGE: ${{ steps.tag.outputs.image }}
+        run: |
+          if docker buildx imagetools inspect "$IMAGE" > /dev/null 2>&1; then
+              echo "$IMAGE is published already"
+              exit 0
+          fi
+          zstd -dc hydra-image/image.tar.zst | docker load
+          docker image inspect "$IMAGE" > /dev/null || { echo "::error::the tarball has no $IMAGE"; exit 1; }
+          docker push "$IMAGE"
+
+      - name: Commit the version on the PR head
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          git init -q pr && cd pr
+          git config user.name 'scylla-sct[bot]'
+          git config user.email 'scylla-sct[bot]@users.noreply.github.com'
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${HEAD_REPO}.git"
+          git fetch -q --depth 1 origin "$HEAD_SHA"
+          git checkout -q FETCH_HEAD
+          echo "$TAG" > docker/env/version
+          # requirements.txt comes from the build: only this one path, size-capped
+          head -c 2000000 ../hydra-image/requirements.txt > requirements.txt
+          git add docker/env/version requirements.txt
+          git commit -q -m "chore(hydra): create image $TAG"
+          git show --stat HEAD
+          # No force: when the branch moved after HEAD_SHA, the push is refused.
+          git push origin "HEAD:refs/heads/${HEAD_REF}"
