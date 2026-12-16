@@ -3,6 +3,7 @@ name = 'scylla-cluster-tests'
 version = '0.1'
 requires-python = ">=3.15, <3.16"
 dependencies = [
+    # DEMO scenario A: a dependency change on master (changes the h- hash)
     "aexpect==1.6.2",
     "anyconfig==0.14.0",
     "awscli==1.45.28",
