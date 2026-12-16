@@ -1,0 +1,115 @@
+name: Hydra image
+
+# SCT-1496 (#17493), DEMO copy: the registry is ghcr.io/fruch/hydra instead of docker.io/scylladb/hydra,
+# so the Docker Hub secrets are replaced by the repo's own GITHUB_TOKEN.
+# A pull request builds with a read-only token and never pushes. Only a push, which runs merged code,
+# gets packages: write and publishes.
+
+on:
+  pull_request:
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'uv.lock'
+      - 'pyproject.toml'
+      - 'docker/env/hydra.sh'
+      - '.github/workflows/hydra-image.yaml'
+  push:
+    branches:
+      - master
+      - 'branch-*'
+      - 'perf-v*'
+      - 'manager-*'
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'uv.lock'
+      - 'pyproject.toml'
+      - 'docker/env/hydra.sh'
+      - '.github/workflows/hydra-image.yaml'
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pr-build:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read   # DEMO: only to see a private ghcr package; Docker Hub needs no login to read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Log in to ghcr.io (read only)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Compute the image tag
+        id: image
+        run: |
+          image=$(./docker/env/hydra.sh --print-image)
+          echo "name=${image}" >> "$GITHUB_OUTPUT"
+          if docker buildx imagetools inspect "${image}" > /dev/null 2>&1; then
+              echo "${image} is published already, nothing to build"
+              echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+              echo "${image} is not published: build it, and do NOT push (pull_request)"
+          fi
+      - if: steps.image.outputs.exists != 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build only
+        if: steps.image.outputs.exists != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          tags: ${{ steps.image.outputs.name }}
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  publish:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Log in to ghcr.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Compute the image tag
+        id: image
+        run: |
+          image=$(./docker/env/hydra.sh --print-image)
+          echo "name=${image}" >> "$GITHUB_OUTPUT"
+          # A tag is never overwritten: the base image and apt packages float, so a rebuild differs.
+          if docker buildx imagetools inspect "${image}" > /dev/null 2>&1; then
+              echo "${image} is published already, nothing to build"
+              echo "exists=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.image.outputs.exists != 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build and publish
+        if: steps.image.outputs.exists != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          tags: ${{ steps.image.outputs.name }}
+          push: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
