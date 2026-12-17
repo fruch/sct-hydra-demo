@@ -567,7 +567,16 @@ function hydra_image_present () {
 }
 function hydra_image_pull () {
     echo "Pull version ${VERSION} from Docker Hub..."
-    $tool ${DOCKER_HOST} pull "${DOCKER_REGISTRY}/${DOCKER_REPO}:${VERSION}"
+    # auth.docker.io has transient timeouts, and one of them must not fail the whole run.
+    local pull_attempt
+    for pull_attempt in 1 2 3; do
+        $tool ${DOCKER_HOST} pull "${DOCKER_REGISTRY}/${DOCKER_REPO}:${VERSION}" && return 0
+        [[ ${pull_attempt} -lt 3 ]] || break
+        echo "Pull attempt ${pull_attempt} failed, retrying in 10s..."
+        sleep 10
+    done
+    echo "Failed to pull ${DOCKER_REGISTRY}/${DOCKER_REPO}:${VERSION} after 3 attempts" 1>&2
+    return 1
 }
 # A dry run only prints `docker run`, so it needs no image (and the runner in it is not real).
 if [[ -n "$HYDRA_DRY_RUN" ]]; then

@@ -1,3 +1,4 @@
+# DEMO 2026-12-17: rerun after rebasing 17493 (changes the hash tag)
 ARG PYTHON_IMAGE_TAG=3.15-slim-trixie
 
 FROM python:$PYTHON_IMAGE_TAG AS apt_base
